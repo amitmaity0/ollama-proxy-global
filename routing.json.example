@@ -1,0 +1,76 @@
+{
+  "enabled": true,
+  "default_model": null,
+  "profiles": {
+    "support-remediation": {
+      "default_model": "qwen2.5:7b",
+      "rules": [
+        {
+          "name": "support-json",
+          "when": {
+            "json_mode": true
+          },
+          "model": "qwen2.5:7b"
+        }
+      ]
+    },
+    "erp-codegen": {
+      "default_model": "qwen2.5-coder:7b",
+      "rules": [
+        {
+          "name": "erp-large-codegen",
+          "when": {
+            "min_prompt_chars": 30000
+          },
+          "model": "qwen2.5-coder:32b"
+        }
+      ]
+    },
+    "rag-review": {
+      "default_model": "qwen2.5:14b",
+      "rules": [
+        {
+          "name": "rag-review-json",
+          "when": {
+            "json_mode": true
+          },
+          "model": "qwen2.5:14b"
+        }
+      ]
+    },
+    "hypothesis-generation": {
+      "default_model": "qwen2.5:14b"
+    }
+  },
+  "rules": [
+    {
+      "name": "embedding-requests",
+      "when": {
+        "embedding": true
+      },
+      "model": "nomic-embed-text"
+    },
+    {
+      "name": "json-output",
+      "when": {
+        "json_mode": true
+      },
+      "model": "qwen2.5:7b"
+    },
+    {
+      "name": "long-context",
+      "when": {
+        "min_prompt_chars": 40000
+      },
+      "model": "qwen2.5:32b"
+    },
+    {
+      "name": "openai-chat",
+      "when": {
+        "path_prefix": "/v1/chat/completions",
+        "request_style": "openai"
+      },
+      "model": "qwen2.5-coder:7b"
+    }
+  ]
+}
