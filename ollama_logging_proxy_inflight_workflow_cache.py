@@ -20,6 +20,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 
+APP_BRAND_NAME = os.getenv("OLLAMA_PROXY_BRAND_NAME", "Ollama Proxy")
+APP_VERSION = os.getenv("OLLAMA_PROXY_VERSION", "0.1.0")
+APP_GITHUB_URL = os.getenv(
+    "OLLAMA_PROXY_GITHUB_URL",
+    "https://github.com/your-org/ollama-proxy",
+)
+
 LOG_DIR = Path(os.getenv("OLLAMA_LOG_DIR", "./logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -31,6 +38,15 @@ CACHE_DB = Path(
         str(LOG_DIR / "ollama_response_cache.sqlite3"),
     )
 )
+
+HISTORY_DB = Path(
+    os.getenv(
+        "OLLAMA_PROXY_HISTORY_DB",
+        str(LOG_DIR / "ollama_request_history.sqlite3"),
+    )
+)
+
+HISTORY_ENABLED = os.getenv("OLLAMA_PROXY_HISTORY_ENABLED", "1") == "1"
 
 # Cache modes:
 # - off        : no cache
@@ -140,8 +156,11 @@ app = FastAPI(title="Ollama Readable Logging Proxy With Response Cache")
 
 log_lock = asyncio.Lock()
 cache_lock = asyncio.Lock()
+history_lock = asyncio.Lock()
 inflight_lock = asyncio.Lock()
 inflight_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+active_call_lock = asyncio.Lock()
+active_proxy_calls: dict[str, dict[str, Any]] = {}
 
 
 # =============================================================================
@@ -204,6 +223,56 @@ def truncate_for_log(value: Any) -> Any:
         return {key: truncate_for_log(item) for key, item in value.items()}
 
     return value
+
+
+async def register_active_call(
+    *,
+    request_id: str,
+    method: str,
+    path: str,
+    model: str | None,
+    workflow: dict[str, Any],
+) -> None:
+    async with active_call_lock:
+        active_proxy_calls[request_id] = {
+            "request_id": request_id,
+            "method": method,
+            "path": path,
+            "model": model,
+            "workflow": workflow,
+            "started_at": now_iso(),
+            "started_monotonic": time.monotonic(),
+        }
+
+
+async def unregister_active_call(request_id: str) -> None:
+    async with active_call_lock:
+        active_proxy_calls.pop(request_id, None)
+
+
+async def active_call_snapshot() -> dict[str, Any]:
+    async with active_call_lock:
+        now = time.monotonic()
+        calls = []
+
+        for item in active_proxy_calls.values():
+            calls.append(
+                {
+                    "request_id": item["request_id"],
+                    "method": item["method"],
+                    "path": item["path"],
+                    "model": item["model"],
+                    "workflow": item["workflow"],
+                    "started_at": item["started_at"],
+                    "elapsed_ms": round((now - item["started_monotonic"]) * 1000, 2),
+                }
+            )
+
+    calls.sort(key=lambda item: item["elapsed_ms"], reverse=True)
+    return {
+        "count": len(calls),
+        "calls": calls[:10],
+    }
 
 
 def redact_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -833,11 +902,18 @@ def apply_routing_to_request_body(
 
 async def forward_without_logging_or_cache(
     *,
+    request_id: str,
+    timestamp: str,
+    started: float,
     method: str,
+    proxy_path: str,
     target_url: str,
     query_params: dict[str, Any],
     raw_body: bytes,
     request_headers: dict[str, str],
+    request_headers_redacted: dict[str, str],
+    request_body: Any,
+    metadata: dict[str, Any],
 ) -> Response:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -850,28 +926,90 @@ async def forward_without_logging_or_cache(
             )
 
         response_content_type = upstream_response.headers.get("content-type")
+        elapsed_ms = round((time.time() - started) * 1000, 2)
+        response_headers = filter_downstream_response_headers(
+            dict(upstream_response.headers)
+        )
+
+        await append_history(
+            request_id=request_id,
+            timestamp=timestamp,
+            method=method,
+            path=proxy_path,
+            query=query_params,
+            request_headers=request_headers_redacted,
+            request_body=request_body,
+            status_code=upstream_response.status_code,
+            response_headers=redact_headers(response_headers),
+            response_content=upstream_response.content,
+            response_content_type=response_content_type,
+            elapsed_ms=elapsed_ms,
+            cache_info={
+                "enabled": cache_is_enabled(),
+                "mode": CACHE_MODE,
+                "path_cacheable": False,
+                "hit": False,
+                "stored": False,
+                "cache_key": None,
+                "bypass": "embedding",
+                "workflow": metadata.get("workflow"),
+                "routing": metadata.get("routing"),
+            },
+            metadata=metadata,
+            bypass=True,
+        )
 
         return Response(
             content=upstream_response.content,
             status_code=upstream_response.status_code,
-            headers=filter_downstream_response_headers(dict(upstream_response.headers)),
+            headers=response_headers,
             media_type=response_content_type,
         )
 
     except Exception as exc:
+        elapsed_ms = round((time.time() - started) * 1000, 2)
+        error_body = {
+            "error": "Ollama proxy failed during bypass forwarding",
+            "detail": repr(exc),
+            "ollama_base_url": OLLAMA_BASE_URL,
+            "target_url": target_url,
+            "hint": (
+                "Check OLLAMA_BASE_URL. If proxy and Ollama are on the same "
+                "machine, use http://127.0.0.1:11434. Also check for typos "
+                "such as m4.lcoal instead of m4.local."
+            ),
+        }
+        await append_history(
+            request_id=request_id,
+            timestamp=timestamp,
+            method=method,
+            path=proxy_path,
+            query=query_params,
+            request_headers=request_headers_redacted,
+            request_body=request_body,
+            status_code=502,
+            response_headers={},
+            response_content=stable_json(error_body).encode("utf-8"),
+            response_content_type="application/json",
+            elapsed_ms=elapsed_ms,
+            cache_info={
+                "enabled": cache_is_enabled(),
+                "mode": CACHE_MODE,
+                "path_cacheable": False,
+                "hit": False,
+                "stored": False,
+                "cache_key": None,
+                "bypass": "embedding",
+                "workflow": metadata.get("workflow"),
+                "routing": metadata.get("routing"),
+            },
+            metadata=metadata,
+            error=repr(exc),
+            bypass=True,
+        )
         return JSONResponse(
             status_code=502,
-            content={
-                "error": "Ollama proxy failed during bypass forwarding",
-                "detail": repr(exc),
-                "ollama_base_url": OLLAMA_BASE_URL,
-                "target_url": target_url,
-                "hint": (
-                    "Check OLLAMA_BASE_URL. If proxy and Ollama are on the same "
-                    "machine, use http://127.0.0.1:11434. Also check for typos "
-                    "such as m4.lcoal instead of m4.local."
-                ),
-            },
+            content=error_body,
         )
 
 # =============================================================================
@@ -1148,6 +1286,187 @@ def cache_set(
                 stable_json(metadata or {}),
             ),
         )
+
+
+# =============================================================================
+# Request History Helpers
+# =============================================================================
+
+def init_history_db() -> None:
+    HISTORY_DB.parent.mkdir(parents=True, exist_ok=True)
+
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ollama_request_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query_json TEXT NOT NULL,
+                request_headers_json TEXT NOT NULL,
+                request_body_json TEXT NOT NULL,
+                status_code INTEGER,
+                response_headers_json TEXT NOT NULL,
+                response_content BLOB NOT NULL,
+                response_content_type TEXT,
+                elapsed_ms REAL NOT NULL,
+                cache_key TEXT,
+                cache_status TEXT NOT NULL,
+                cache_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ollama_request_history_timestamp
+            ON ollama_request_history(timestamp)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ollama_request_history_path
+            ON ollama_request_history(path)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ollama_request_history_cache_status
+            ON ollama_request_history(cache_status)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ollama_request_history_metadata
+            ON ollama_request_history(metadata_json)
+            """
+        )
+
+
+def derive_cache_status(
+    *,
+    cache_info: dict[str, Any],
+    error: str | None = None,
+    bypass: bool = False,
+) -> str:
+    if error is not None:
+        return "error"
+
+    if bypass:
+        return "bypass"
+
+    if cache_info.get("hit") is True:
+        return "hit"
+
+    if cache_info.get("stored") is True:
+        return "stored"
+
+    inflight = cache_info.get("inflight")
+    if isinstance(inflight, dict) and inflight.get("joined_existing") is True:
+        return "inflight_joined"
+
+    if not cache_info.get("enabled"):
+        return "cache_disabled"
+
+    if not cache_info.get("path_cacheable"):
+        return "non_cacheable"
+
+    if cache_info.get("cache_key"):
+        return "miss_not_stored"
+
+    return "unknown"
+
+
+def history_set(
+    *,
+    request_id: str,
+    timestamp: str,
+    method: str,
+    path: str,
+    query: dict[str, Any],
+    request_headers: dict[str, str],
+    request_body: Any,
+    status_code: int | None,
+    response_headers: dict[str, str],
+    response_content: bytes,
+    response_content_type: str | None,
+    elapsed_ms: float,
+    cache_info: dict[str, Any],
+    metadata: dict[str, Any],
+    error: str | None = None,
+    bypass: bool = False,
+) -> None:
+    if not HISTORY_ENABLED:
+        return
+
+    HISTORY_DB.parent.mkdir(parents=True, exist_ok=True)
+    cache_status = derive_cache_status(
+        cache_info=cache_info,
+        error=error,
+        bypass=bypass,
+    )
+
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO ollama_request_history (
+                request_id,
+                timestamp,
+                method,
+                path,
+                query_json,
+                request_headers_json,
+                request_body_json,
+                status_code,
+                response_headers_json,
+                response_content,
+                response_content_type,
+                elapsed_ms,
+                cache_key,
+                cache_status,
+                cache_json,
+                metadata_json,
+                error,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                request_id,
+                timestamp,
+                method,
+                path,
+                stable_json(query),
+                stable_json(request_headers),
+                stable_json(request_body),
+                status_code,
+                stable_json(response_headers),
+                response_content,
+                response_content_type,
+                elapsed_ms,
+                cache_info.get("cache_key"),
+                cache_status,
+                stable_json(cache_info),
+                stable_json(metadata),
+                error,
+                now_iso(),
+            ),
+        )
+
+
+async def append_history(
+    **kwargs,
+) -> None:
+    if not HISTORY_ENABLED:
+        return
+
+    async with history_lock:
+        init_history_db()
+        history_set(**kwargs)
 
 
 # =============================================================================
@@ -1492,17 +1811,26 @@ async def append_readable_log(entry: str) -> None:
 async def startup() -> None:
     if cache_is_enabled():
         init_cache_db()
+    if HISTORY_ENABLED:
+        init_history_db()
 
 
 @app.get("/__proxy/health")
 async def health() -> JSONResponse:
+    active_calls = await active_call_snapshot()
+
     return JSONResponse(
         {
             "status": "ok",
+            "brand_name": APP_BRAND_NAME,
+            "version": APP_VERSION,
+            "github_url": APP_GITHUB_URL,
             "ollama_base_url": OLLAMA_BASE_URL,
             "cache_mode": CACHE_MODE,
             "cache_enabled": cache_is_enabled(),
             "cache_db": str(CACHE_DB),
+            "history_enabled": HISTORY_ENABLED,
+            "history_db": str(HISTORY_DB),
             "log_file": str(READABLE_LOG_FILE),
             "bypass_embedding_calls": BYPASS_EMBEDDING_CALLS,
             "embedding_path_prefixes": list(EMBEDDING_PATH_PREFIXES),
@@ -1511,6 +1839,8 @@ async def health() -> JSONResponse:
             "workflow_cache_key_header": WORKFLOW_CACHE_KEY_HEADER,
             "inflight_dedup_enabled": INFLIGHT_DEDUP_ENABLED,
             "inflight_request_count": len(inflight_tasks),
+            "active_proxy_call_count": active_calls["count"],
+            "active_proxy_calls": active_calls["calls"],
             "routing": {
                 "enabled": routing_is_enabled(),
                 "config_path": ROUTING_CONFIG_PATH or None,
@@ -1784,6 +2114,255 @@ async def cache_entry_detail(cache_key: str) -> JSONResponse:
     )
 
 
+def history_entry_summary_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    request_body = safe_parse_json(row["request_body_json"].encode("utf-8"))
+    metadata = safe_parse_json(row["metadata_json"].encode("utf-8"))
+    workflow = metadata.get("workflow", {}) if isinstance(metadata, dict) else {}
+
+    return {
+        "request_id": row["request_id"],
+        "request_id_short": row["request_id"][:12],
+        "cache_key": row["cache_key"],
+        "cache_key_short": row["cache_key"][:12] if row["cache_key"] else None,
+        "method": row["method"],
+        "path": row["path"],
+        "model": get_model_from_request_body(request_body),
+        "status_code": row["status_code"],
+        "response_content_type": row["response_content_type"],
+        "response_bytes": row["response_bytes"],
+        "timestamp": row["timestamp"],
+        "elapsed_ms": row["elapsed_ms"],
+        "cache_status": row["cache_status"],
+        "workflow": workflow,
+        "routing": metadata.get("routing") if isinstance(metadata, dict) else None,
+        "error": row["error"],
+    }
+
+
+@app.get("/__proxy/history/stats")
+async def history_stats() -> JSONResponse:
+    if not HISTORY_DB.exists():
+        return JSONResponse(
+            {
+                "history_enabled": HISTORY_ENABLED,
+                "history_db": str(HISTORY_DB),
+                "entries": 0,
+                "by_cache_status": [],
+            }
+        )
+
+    with sqlite3.connect(HISTORY_DB) as conn:
+        entries = conn.execute(
+            "SELECT COUNT(*) FROM ollama_request_history"
+        ).fetchone()[0]
+        by_cache_status = conn.execute(
+            """
+            SELECT cache_status, COUNT(*) AS entries
+            FROM ollama_request_history
+            GROUP BY cache_status
+            ORDER BY entries DESC
+            """
+        ).fetchall()
+
+    return JSONResponse(
+        {
+            "history_enabled": HISTORY_ENABLED,
+            "history_db": str(HISTORY_DB),
+            "entries": entries,
+            "by_cache_status": [
+                {
+                    "cache_status": row[0],
+                    "entries": row[1],
+                }
+                for row in by_cache_status
+            ],
+        }
+    )
+
+
+@app.get("/__proxy/history/entries")
+async def history_entries(
+    q: str = "",
+    path: str = "",
+    status: str = "",
+    cache_status: str = "",
+    project: str = "",
+    profile: str = "",
+    workflow: str = "",
+    trace_id: str = "",
+    limit: int = 100,
+) -> JSONResponse:
+    if not HISTORY_DB.exists():
+        return JSONResponse(
+            {
+                "history_enabled": HISTORY_ENABLED,
+                "history_db": str(HISTORY_DB),
+                "entries": [],
+                "limit": limit,
+            }
+        )
+
+    limit = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if q.strip():
+        pattern = f"%{q.strip()}%"
+        clauses.append(
+            """
+            (
+                request_id LIKE ?
+                OR cache_key LIKE ?
+                OR path LIKE ?
+                OR query_json LIKE ?
+                OR request_body_json LIKE ?
+                OR CAST(response_content AS TEXT) LIKE ?
+            )
+            """
+        )
+        params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
+
+    if path.strip():
+        clauses.append("path = ?")
+        params.append(path.strip())
+
+    if cache_status.strip():
+        clauses.append("cache_status = ?")
+        params.append(cache_status.strip())
+
+    if status.strip():
+        try:
+            status_code = int(status.strip())
+        except ValueError:
+            status_code = None
+
+        if status_code is not None:
+            clauses.append("status_code = ?")
+            params.append(status_code)
+
+    metadata_filters = {
+        "project": project,
+        "profile": profile,
+        "workflow": workflow,
+        "trace_id": trace_id,
+    }
+    for metadata_key, metadata_value in metadata_filters.items():
+        if not metadata_value.strip():
+            continue
+
+        clauses.append("metadata_json LIKE ?")
+        params.append(f'%"{metadata_key}":"{metadata_value.strip()}"%')
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"""
+            SELECT
+                request_id,
+                method,
+                path,
+                status_code,
+                response_content_type,
+                length(response_content) AS response_bytes,
+                timestamp,
+                elapsed_ms,
+                cache_key,
+                cache_status,
+                request_body_json,
+                metadata_json,
+                error
+            FROM ollama_request_history
+            {where_sql}
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+            """,
+            (*params, limit),
+        ).fetchall()
+
+    return JSONResponse(
+        {
+            "history_enabled": HISTORY_ENABLED,
+            "history_db": str(HISTORY_DB),
+            "limit": limit,
+            "entries": [history_entry_summary_from_row(row) for row in rows],
+        }
+    )
+
+
+@app.get("/__proxy/history/entry/{request_id}")
+async def history_entry_detail(request_id: str) -> JSONResponse:
+    if not HISTORY_DB.exists():
+        return JSONResponse(status_code=404, content={"error": "history_db_not_found"})
+
+    with sqlite3.connect(HISTORY_DB) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT
+                request_id,
+                timestamp,
+                method,
+                path,
+                query_json,
+                request_headers_json,
+                request_body_json,
+                status_code,
+                response_headers_json,
+                response_content,
+                response_content_type,
+                elapsed_ms,
+                cache_key,
+                cache_status,
+                cache_json,
+                metadata_json,
+                error,
+                created_at
+            FROM ollama_request_history
+            WHERE request_id = ?
+            """,
+            (request_id,),
+        ).fetchone()
+
+    if row is None:
+        return JSONResponse(status_code=404, content={"error": "history_entry_not_found"})
+
+    response_content = row["response_content"]
+    response_content_type = row["response_content_type"]
+
+    return JSONResponse(
+        {
+            "request_id": row["request_id"],
+            "timestamp": row["timestamp"],
+            "method": row["method"],
+            "path": row["path"],
+            "query": safe_parse_json(row["query_json"].encode("utf-8")),
+            "request_headers": safe_parse_json(
+                row["request_headers_json"].encode("utf-8")
+            ),
+            "request_body": safe_parse_json(row["request_body_json"].encode("utf-8")),
+            "status_code": row["status_code"],
+            "response_headers": safe_parse_json(
+                row["response_headers_json"].encode("utf-8")
+            ),
+            "response_body": parse_response_body_for_log(
+                response_content,
+                response_content_type,
+            ),
+            "response_content_type": response_content_type,
+            "response_bytes": len(response_content),
+            "elapsed_ms": row["elapsed_ms"],
+            "cache_key": row["cache_key"],
+            "cache_status": row["cache_status"],
+            "cache": safe_parse_json(row["cache_json"].encode("utf-8")),
+            "metadata": safe_parse_json(row["metadata_json"].encode("utf-8")),
+            "error": row["error"],
+            "created_at": row["created_at"],
+        }
+    )
+
+
 @app.get("/__proxy/cache/ui")
 async def cache_ui() -> HTMLResponse:
     return HTMLResponse(
@@ -1797,15 +2376,59 @@ async def cache_ui() -> HTMLResponse:
   <style>
     :root {
       color-scheme: light;
-      --bg: #f6f7f9;
+      --bg: #f4f6f8;
       --panel: #ffffff;
-      --line: #d7dce2;
-      --text: #1e252d;
-      --muted: #64707d;
-      --accent: #0b6bcb;
-      --accent-soft: #e7f1fd;
+      --panel-soft: #f9fafb;
+      --line: #d8dee6;
+      --line-strong: #b9c2ce;
+      --text: #17202a;
+      --muted: #647283;
+      --muted-strong: #475569;
+      --accent: #1769aa;
+      --accent-soft: #e8f2fb;
+      --success: #237a57;
+      --success-soft: #e9f6ef;
+      --warning: #9a5b13;
+      --warning-soft: #fff4df;
       --danger: #b42318;
+      --danger-soft: #fdeceb;
+      --neutral-soft: #eef2f6;
+      --route-soft: #eef5ff;
+      --route-text: #245b9c;
+      --dim-soft: #f1f5f9;
       --code: #111827;
+      --code-text: #e5e7eb;
+      --input: #ffffff;
+      --modal-overlay: rgba(15, 23, 42, 0.48);
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --panel: #111c2e;
+      --panel-soft: #16233a;
+      --line: #2a3a52;
+      --line-strong: #40536f;
+      --text: #e6edf7;
+      --muted: #91a0b7;
+      --muted-strong: #b5c0d0;
+      --accent: #5aa7e8;
+      --accent-soft: #173450;
+      --success: #6fd3a2;
+      --success-soft: #113829;
+      --warning: #f0bd68;
+      --warning-soft: #3b2d14;
+      --danger: #ff8a80;
+      --danger-soft: #421f22;
+      --neutral-soft: #223047;
+      --route-soft: #173450;
+      --route-text: #94c5f4;
+      --dim-soft: #18243a;
+      --code: #050914;
+      --code-text: #dbeafe;
+      --input: #0d1728;
+      --modal-overlay: rgba(2, 6, 23, 0.72);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
     }
     * { box-sizing: border-box; }
     body {
@@ -1815,29 +2438,67 @@ async def cache_ui() -> HTMLResponse:
       color: var(--text);
     }
     header {
-      padding: 18px 24px 12px;
+      padding: 18px 24px 14px;
       border-bottom: 1px solid var(--line);
       background: var(--panel);
     }
+    .topbar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 14px;
+    }
     h1 {
-      margin: 0 0 8px;
-      font-size: 22px;
+      margin: 0;
+      font-size: 21px;
       font-weight: 650;
       letter-spacing: 0;
     }
-    .meta {
-      display: flex;
-      gap: 16px;
-      flex-wrap: wrap;
+    .subtitle {
+      margin-top: 4px;
       color: var(--muted);
       font-size: 13px;
     }
+    .actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .metric-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(130px, 1fr));
+      gap: 10px;
+    }
+    .metric {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--panel-soft);
+      min-width: 0;
+    }
+    .metric-label {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .metric-value {
+      margin-top: 4px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 16px;
+      font-weight: 700;
+    }
     main {
       display: grid;
-      grid-template-columns: minmax(360px, 42%) minmax(0, 1fr);
+      grid-template-columns: minmax(390px, 40%) minmax(0, 1fr);
       gap: 16px;
       padding: 16px 24px 24px;
-      height: calc(100vh - 78px);
+      height: calc(100vh - 189px);
     }
     .panel {
       background: var(--panel);
@@ -1845,23 +2506,82 @@ async def cache_ui() -> HTMLResponse:
       border-radius: 8px;
       min-height: 0;
       overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .panel-note {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .view-tabs {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .view-tab {
+      width: auto;
+      height: 30px;
+      padding: 0 10px;
+      background: var(--input);
+      color: var(--muted-strong);
+      border-color: var(--line);
+    }
+    .view-tab.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
     }
     .filters {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) repeat(7, minmax(90px, 120px));
-      gap: 8px;
-      padding: 12px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      padding: 12px 14px;
       border-bottom: 1px solid var(--line);
+      background: var(--panel-soft);
+    }
+    .filters.hidden {
+      display: none;
+    }
+    .field {
+      min-width: 0;
+    }
+    .field.wide {
+      grid-column: span 2;
+    }
+    label {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--muted-strong);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
     }
     input, select, button {
-      height: 34px;
+      width: 100%;
+      height: 36px;
       border: 1px solid var(--line);
       border-radius: 6px;
       padding: 0 10px;
       font: inherit;
       font-size: 13px;
-      background: #fff;
+      background: var(--input);
       color: var(--text);
+    }
+    input:focus {
+      outline: 2px solid rgba(23, 105, 170, 0.18);
+      border-color: var(--accent);
     }
     button {
       background: var(--accent);
@@ -1870,94 +2590,209 @@ async def cache_ui() -> HTMLResponse:
       cursor: pointer;
       font-weight: 600;
     }
+    button.secondary {
+      background: var(--input);
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
+    button.danger {
+      background: var(--danger);
+      color: #fff;
+      border-color: var(--danger);
+    }
+    button.ghost {
+      width: auto;
+      background: transparent;
+      color: var(--accent);
+      border-color: transparent;
+    }
+    .filter-actions {
+      display: flex;
+      gap: 8px;
+      align-items: end;
+    }
     .list {
-      height: calc(100% - 59px);
+      height: calc(100% - 179px);
       overflow: auto;
+    }
+    .list.expanded {
+      height: calc(100% - 57px);
     }
     .entry {
       width: 100%;
       display: grid;
       grid-template-columns: 1fr auto;
       gap: 6px 10px;
-      padding: 11px 12px;
+      padding: 12px 14px;
       border: 0;
       border-bottom: 1px solid var(--line);
-      background: #fff;
+      background: var(--panel);
       color: var(--text);
       text-align: left;
       cursor: pointer;
+      min-height: 86px;
     }
-    .entry:hover, .entry.active { background: var(--accent-soft); }
+    .entry:hover { background: var(--panel-soft); }
+    .entry.active {
+      background: var(--accent-soft);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .entry.cache-hit, .entry.cache-stored {
+      box-shadow: inset 3px 0 0 var(--success);
+    }
+    .entry.non-cached {
+      box-shadow: inset 3px 0 0 var(--warning);
+    }
+    .entry.cache-error {
+      box-shadow: inset 3px 0 0 var(--danger);
+    }
     .entry-title {
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-weight: 650;
+      font-weight: 700;
       font-size: 13px;
+    }
+    .entry-path {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .entry-meta {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
     }
     .pill {
       border-radius: 999px;
-      padding: 2px 8px;
-      background: #eef2f6;
-      color: var(--muted);
+      padding: 3px 8px;
+      background: var(--neutral-soft);
+      color: var(--muted-strong);
       font-size: 12px;
+      font-weight: 650;
       align-self: start;
+      white-space: nowrap;
     }
-    .entry-sub {
-      grid-column: 1 / -1;
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      color: var(--muted);
-      font-size: 12px;
+    .pill.ok { background: var(--success-soft); color: var(--success); }
+    .pill.warn { background: var(--warning-soft); color: var(--warning); }
+    .pill.err { background: var(--danger-soft); color: var(--danger); }
+    .pill.route { background: var(--route-soft); color: var(--route-text); }
+    .pill.cached { background: var(--success-soft); color: var(--success); }
+    .pill.uncached { background: var(--warning-soft); color: var(--warning); }
+    .pill.dim { background: var(--dim-soft); color: var(--muted); }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
     .detail {
       height: 100%;
       overflow: auto;
-      padding: 14px;
+      padding: 0;
+    }
+    .detail-head {
+      padding: 16px 18px 12px;
+      border-bottom: 1px solid var(--line);
+      background: var(--panel-soft);
+    }
+    .detail-title-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
     }
     .detail h2 {
-      margin: 0 0 10px;
+      margin: 0;
+      min-width: 0;
+      overflow-wrap: anywhere;
       font-size: 18px;
+      line-height: 1.3;
       letter-spacing: 0;
+    }
+    .detail-sub {
+      color: var(--muted);
+      font-size: 12px;
     }
     .kv {
       display: grid;
-      grid-template-columns: 130px minmax(0, 1fr);
-      gap: 6px 12px;
-      margin-bottom: 14px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
       font-size: 13px;
     }
-    .kv div:nth-child(odd) { color: var(--muted); }
+    .kv-item {
+      min-width: 0;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--panel);
+    }
+    .kv-label {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 650;
+      text-transform: uppercase;
+    }
+    .kv-value {
+      margin-top: 3px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 650;
+    }
     .tabs {
       display: flex;
-      gap: 6px;
-      margin: 10px 0;
+      gap: 4px;
+      padding: 12px 18px 0;
       border-bottom: 1px solid var(--line);
+      background: var(--panel);
+      position: sticky;
+      top: 0;
+      z-index: 1;
     }
     .tab {
-      height: 32px;
+      width: auto;
+      height: 34px;
       color: var(--text);
       background: transparent;
       border: 1px solid transparent;
       border-bottom: 0;
       border-radius: 6px 6px 0 0;
+      padding: 0 12px;
     }
     .tab.active {
-      background: #fff;
+      background: var(--panel-soft);
       border-color: var(--line);
       color: var(--accent);
     }
+    .payload {
+      padding: 14px 18px 18px;
+      background: var(--panel);
+    }
+    .payload-toolbar {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .payload-toolbar button {
+      width: auto;
+      height: 32px;
+    }
     pre {
       margin: 0;
-      padding: 12px;
+      padding: 14px;
       border: 1px solid var(--line);
       border-radius: 6px;
-      background: #0f172a;
-      color: #e5e7eb;
+      background: var(--code);
+      color: var(--code-text);
       overflow: auto;
-      min-height: 320px;
+      min-height: 420px;
       line-height: 1.45;
       font-size: 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1969,33 +2804,214 @@ async def cache_ui() -> HTMLResponse:
       color: var(--muted);
       text-align: center;
     }
+    .modal {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: none;
+      align-items: stretch;
+      justify-content: center;
+      padding: 24px;
+      background: var(--modal-overlay);
+    }
+    .modal.open {
+      display: flex;
+    }
+    .modal-panel {
+      display: flex;
+      flex-direction: column;
+      width: min(1180px, 100%);
+      max-height: 100%;
+      background: var(--panel);
+      border-radius: 8px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+      overflow: hidden;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--panel-soft);
+    }
+    .modal-title {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .modal-actions {
+      display: flex;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .modal-actions button {
+      width: auto;
+      height: 32px;
+    }
+    .modal-body {
+      min-height: 0;
+      overflow: auto;
+      padding: 14px;
+      background: var(--panel);
+    }
+    .modal-body pre {
+      min-height: calc(100vh - 150px);
+      white-space: pre;
+      overflow-wrap: normal;
+    }
+    .app-footer {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 16px;
+      align-items: center;
+      padding: 10px 24px;
+      border-top: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .footer-meta,
+    .footer-active {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .footer-active {
+      justify-content: flex-end;
+    }
+    .footer-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 650;
+    }
+    .footer-link:hover {
+      text-decoration: underline;
+    }
+    .active-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--success);
+      box-shadow: 0 0 0 3px var(--success-soft);
+    }
+    .active-dot.busy {
+      background: var(--warning);
+      box-shadow: 0 0 0 3px var(--warning-soft);
+    }
     .error { color: var(--danger); }
-    @media (max-width: 900px) {
+    @media (max-width: 1100px) {
       main {
         grid-template-columns: 1fr;
         height: auto;
       }
+      .app-footer { grid-template-columns: 1fr; }
+      .footer-active { justify-content: flex-start; }
       .panel { min-height: 420px; }
       .filters { grid-template-columns: 1fr 1fr; }
+      .field.wide { grid-column: span 2; }
+      .list { height: 460px; }
+      .kv { grid-template-columns: 1fr 1fr; }
+      .metric-grid { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 640px) {
+      header { padding: 14px; }
+      main { padding: 12px; }
+      .topbar { display: block; }
+      .actions { margin-top: 10px; }
+      .filters, .metric-grid, .kv { grid-template-columns: 1fr; }
+      .field.wide { grid-column: span 1; }
+      .modal { padding: 10px; }
+      .modal-body pre { min-height: calc(100vh - 130px); }
+      .app-footer { padding: 10px 14px; }
     }
   </style>
 </head>
 <body>
   <header>
-    <h1>Ollama Proxy Cache</h1>
-    <div class="meta" id="stats">Loading cache stats...</div>
+    <div class="topbar">
+      <div>
+        <h1>Ollama Proxy Cache</h1>
+        <div class="subtitle">Inspectable LLM calls, routed models, workflow traces, and replayable payloads.</div>
+      </div>
+      <div class="actions">
+        <button class="secondary" type="button" id="themeToggle">Dark</button>
+        <button class="secondary" type="button" id="refresh">Refresh</button>
+        <button class="danger" type="button" id="clearCache">Clear Cache</button>
+      </div>
+    </div>
+    <div class="metric-grid" id="stats">
+      <div class="metric"><div class="metric-label">History</div><div class="metric-value">Loading</div></div>
+      <div class="metric"><div class="metric-label">Cache Entries</div><div class="metric-value">-</div></div>
+      <div class="metric"><div class="metric-label">Cache Hits</div><div class="metric-value">-</div></div>
+      <div class="metric"><div class="metric-label">History DB</div><div class="metric-value">-</div></div>
+    </div>
   </header>
   <main>
     <section class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">Proxy Calls</div>
+          <div class="panel-note" id="resultSummary">No entries loaded yet</div>
+        </div>
+        <div class="view-tabs" aria-label="Entry view">
+          <button class="view-tab active" type="button" id="browseView">Browse</button>
+          <button class="view-tab" type="button" id="recentView">Recent 10</button>
+        </div>
+      </div>
       <form class="filters" id="filters">
-        <input id="q" type="search" placeholder="Search key, path, request, response">
-        <input id="path" type="text" placeholder="Path filter">
-        <input id="status" type="number" placeholder="Status">
-        <input id="project" type="text" placeholder="Project">
-        <input id="profile" type="text" placeholder="Profile">
-        <input id="workflow" type="text" placeholder="Workflow">
-        <input id="trace_id" type="text" placeholder="Trace ID">
-        <button type="submit">Search</button>
+        <div class="field wide">
+          <label for="q">Search</label>
+          <input id="q" type="search" placeholder="Key, path, request, response">
+        </div>
+        <div class="field">
+          <label for="path">Path</label>
+          <input id="path" type="text" placeholder="/api/chat">
+        </div>
+        <div class="field">
+          <label for="status">Status</label>
+          <input id="status" type="number" placeholder="200">
+        </div>
+        <div class="field">
+          <label for="cache_status">Cache</label>
+          <select id="cache_status">
+            <option value="">Any</option>
+            <option value="hit">Hit</option>
+            <option value="stored">Stored</option>
+            <option value="miss_not_stored">Miss not stored</option>
+            <option value="non_cacheable">Non-cacheable</option>
+            <option value="cache_disabled">Cache disabled</option>
+            <option value="bypass">Bypass</option>
+            <option value="inflight_joined">In-flight joined</option>
+            <option value="error">Error</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="project">Project</label>
+          <input id="project" type="text" placeholder="erp-codegen">
+        </div>
+        <div class="field">
+          <label for="profile">Profile</label>
+          <input id="profile" type="text" placeholder="rag-review">
+        </div>
+        <div class="field">
+          <label for="workflow">Workflow</label>
+          <input id="workflow" type="text" placeholder="invoice-fix">
+        </div>
+        <div class="field">
+          <label for="trace_id">Trace ID</label>
+          <input id="trace_id" type="text" placeholder="run-001">
+        </div>
+        <div class="field filter-actions">
+          <button type="submit">Search</button>
+          <button class="secondary" type="button" id="clearFilters">Clear</button>
+        </div>
       </form>
       <div class="list" id="entries"></div>
     </section>
@@ -2005,79 +3021,237 @@ async def cache_ui() -> HTMLResponse:
       </div>
     </section>
   </main>
+  <footer class="app-footer">
+    <div class="footer-meta">
+      <strong id="footerBrand">Ollama Proxy</strong>
+      <span id="footerVersion">v-</span>
+      <a class="footer-link" id="footerGithub" href="#" target="_blank" rel="noreferrer">GitHub</a>
+    </div>
+    <div class="footer-active">
+      <span class="active-dot" id="activeDot"></span>
+      <span id="activeCalls">Active calls: loading</span>
+    </div>
+  </footer>
+  <div class="modal" id="jsonModal" role="dialog" aria-modal="true" aria-labelledby="jsonModalTitle">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div class="modal-title" id="jsonModalTitle">JSON Viewer</div>
+        <div class="modal-actions">
+          <button class="secondary" type="button" id="copyJson">Copy</button>
+          <button type="button" id="closeJson">Close</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre id="jsonModalContent"></pre>
+      </div>
+    </div>
+  </div>
   <script>
     const entriesEl = document.getElementById("entries");
     const detailEl = document.getElementById("detail");
     const statsEl = document.getElementById("stats");
+    const resultSummaryEl = document.getElementById("resultSummary");
+    const filtersEl = document.getElementById("filters");
+    const jsonModalEl = document.getElementById("jsonModal");
+    const jsonModalTitleEl = document.getElementById("jsonModalTitle");
+    const jsonModalContentEl = document.getElementById("jsonModalContent");
+    const themeToggleEl = document.getElementById("themeToggle");
+    const footerBrandEl = document.getElementById("footerBrand");
+    const footerVersionEl = document.getElementById("footerVersion");
+    const footerGithubEl = document.getElementById("footerGithub");
+    const activeDotEl = document.getElementById("activeDot");
+    const activeCallsEl = document.getElementById("activeCalls");
     let selectedKey = null;
     let selectedDetail = null;
     let activeTab = "request_body";
+    let activeView = "browse";
+
+    function getPreferredTheme() {
+      const stored = localStorage.getItem("ollamaProxyTheme");
+      if (stored === "light" || stored === "dark") return stored;
+
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        return "dark";
+      }
+
+      return "light";
+    }
+
+    function applyTheme(theme) {
+      document.documentElement.dataset.theme = theme;
+      themeToggleEl.textContent = theme === "dark" ? "Light" : "Dark";
+      themeToggleEl.setAttribute("aria-label", `Switch to ${theme === "dark" ? "light" : "dark"} theme`);
+      localStorage.setItem("ollamaProxyTheme", theme);
+    }
 
     function jsonBlock(value) {
-      return JSON.stringify(value, null, 2);
+      const rendered = JSON.stringify(value, null, 2);
+      return rendered === undefined ? String(value) : rendered;
     }
 
     function text(value) {
       return String(value ?? "");
     }
 
+    function compact(value, fallback = "none") {
+      const raw = text(value).trim();
+      return raw || fallback;
+    }
+
+    function formatBytes(value) {
+      const bytes = Number(value || 0);
+      if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+      if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${bytes} B`;
+    }
+
+    function statusClass(status) {
+      const code = Number(status);
+      if (code >= 200 && code < 300) return "ok";
+      if (code >= 400) return "err";
+      return "warn";
+    }
+
+    function cacheStatusLabel(status) {
+      const labels = {
+        hit: "cache hit",
+        stored: "cached",
+        miss_not_stored: "not cached",
+        non_cacheable: "non-cacheable",
+        cache_disabled: "cache off",
+        bypass: "bypass",
+        inflight_joined: "in-flight",
+        error: "error",
+        unknown: "unknown"
+      };
+      return labels[status] || compact(status, "unknown");
+    }
+
+    function cacheStatusClass(status) {
+      if (status === "hit" || status === "stored") return "cached";
+      if (status === "error") return "err";
+      return "uncached";
+    }
+
+    function entryCacheClass(status) {
+      if (status === "hit") return "cache-hit";
+      if (status === "stored") return "cache-stored";
+      if (status === "error") return "cache-error";
+      return "non-cached";
+    }
+
     function entryLabel(entry) {
-      const model = entry.model ? ` - ${entry.model}` : "";
-      return `${entry.method} ${entry.path}${model}`;
+      return compact(entry.model, "no model");
+    }
+
+    function setActiveView(view) {
+      activeView = view;
+      document.getElementById("browseView").classList.toggle("active", view === "browse");
+      document.getElementById("recentView").classList.toggle("active", view === "recent");
+      filtersEl.classList.toggle("hidden", view === "recent");
+      entriesEl.classList.toggle("expanded", view === "recent");
+      loadEntries();
     }
 
     async function loadStats() {
-      const response = await fetch("/__proxy/cache/stats");
-      const stats = await response.json();
-      statsEl.textContent = `Mode: ${stats.cache_mode} | Entries: ${stats.entries} | Hits: ${stats.hits} | DB: ${stats.cache_db}`;
+      const [cacheResponse, historyResponse] = await Promise.all([
+        fetch("/__proxy/cache/stats"),
+        fetch("/__proxy/history/stats")
+      ]);
+      const stats = await cacheResponse.json();
+      const history = await historyResponse.json();
+      statsEl.innerHTML = `
+        <div class="metric"><div class="metric-label">History</div><div class="metric-value">${escapeHtml(text(history.entries))}</div></div>
+        <div class="metric"><div class="metric-label">Cache Entries</div><div class="metric-value">${escapeHtml(text(stats.entries))}</div></div>
+        <div class="metric"><div class="metric-label">Hits</div><div class="metric-value">${escapeHtml(text(stats.hits))}</div></div>
+        <div class="metric"><div class="metric-label">History DB</div><div class="metric-value" title="${escapeHtml(history.history_db)}">${escapeHtml(history.history_db)}</div></div>
+      `;
+    }
+
+    async function loadRuntimeStatus() {
+      const response = await fetch("/__proxy/health");
+      const health = await response.json();
+      const activeCount = Number(health.active_proxy_call_count || 0);
+      const activeCalls = Array.isArray(health.active_proxy_calls)
+        ? health.active_proxy_calls
+        : [];
+      const firstCall = activeCalls[0];
+
+      footerBrandEl.textContent = compact(health.brand_name, "Ollama Proxy");
+      footerVersionEl.textContent = `v${compact(health.version, "unknown")}`;
+      footerGithubEl.href = compact(health.github_url, "#");
+      footerGithubEl.textContent = health.github_url ? "GitHub" : "GitHub link pending";
+      activeDotEl.classList.toggle("busy", activeCount > 0);
+
+      if (firstCall) {
+        activeCallsEl.textContent = `Active calls: ${activeCount} - ${firstCall.method} ${firstCall.path} (${firstCall.elapsed_ms} ms)`;
+      } else {
+        activeCallsEl.textContent = "Active calls: 0";
+      }
     }
 
     async function loadEntries() {
       const params = new URLSearchParams();
-      params.set("limit", "200");
-      for (const id of ["q", "path", "status", "project", "profile", "workflow", "trace_id"]) {
-        const value = document.getElementById(id).value.trim();
-        if (value) params.set(id, value);
+      params.set("limit", activeView === "recent" ? "10" : "200");
+      if (activeView === "browse") {
+        for (const id of ["q", "path", "status", "cache_status", "project", "profile", "workflow", "trace_id"]) {
+          const value = document.getElementById(id).value.trim();
+          if (value) params.set(id, value);
+        }
       }
 
-      entriesEl.innerHTML = '<div class="empty">Loading entries...</div>';
-      const response = await fetch(`/__proxy/cache/entries?${params.toString()}`);
+      entriesEl.innerHTML = `<div class="empty">Loading ${activeView === "recent" ? "recent entries" : "cache entries"}...</div>`;
+      resultSummaryEl.textContent = activeView === "recent" ? "Loading recent activity..." : "Loading...";
+      const response = await fetch(`/__proxy/history/entries?${params.toString()}`);
       const data = await response.json();
       entriesEl.innerHTML = "";
+      resultSummaryEl.textContent = activeView === "recent"
+        ? `${data.entries.length} most recent entries`
+        : `${data.entries.length} entries shown`;
 
       if (!data.entries.length) {
-        entriesEl.innerHTML = '<div class="empty">No cache entries match the current filters.</div>';
+        entriesEl.innerHTML = activeView === "recent"
+          ? '<div class="empty">No recent cache entries are available yet.</div>'
+          : '<div class="empty">No cache entries match the current filters.</div>';
         return;
       }
 
       for (const entry of data.entries) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = `entry${entry.cache_key === selectedKey ? " active" : ""}`;
+        button.className = `entry ${entryCacheClass(entry.cache_status)}${entry.request_id === selectedKey ? " active" : ""}`;
+        const workflow = entry.workflow || {};
+        const routing = entry.routing || {};
         button.innerHTML = `
-          <div class="entry-title">${escapeHtml(entryLabel(entry))}</div>
-          <div class="pill">${escapeHtml(text(entry.status_code))}</div>
-          <div class="entry-sub">
-            <span>${escapeHtml(entry.cache_key_short)}</span>
-            <span>${escapeHtml(text(entry.workflow?.project || "no-project"))}</span>
-            <span>${escapeHtml(text(entry.workflow?.workflow || "no-workflow"))}</span>
-            <span>${escapeHtml(text(entry.response_bytes))} bytes</span>
-            <span>${escapeHtml(text(entry.hit_count))} hits</span>
-            <span>${escapeHtml(entry.updated_at)}</span>
+          <div>
+            <div class="entry-title">${escapeHtml(entryLabel(entry))}</div>
+            <div class="entry-path">${escapeHtml(entry.method)} ${escapeHtml(entry.path)}</div>
+          </div>
+          <div class="pill ${statusClass(entry.status_code)}">${escapeHtml(text(entry.status_code))}</div>
+          <div class="entry-meta">
+            <span class="pill ${cacheStatusClass(entry.cache_status)}">${escapeHtml(cacheStatusLabel(entry.cache_status))}</span>
+            <span class="pill dim mono">${escapeHtml(entry.request_id_short)}</span>
+            <span class="pill dim mono">${escapeHtml(compact(entry.cache_key_short, "no-cache-key"))}</span>
+            <span class="pill">${escapeHtml(compact(workflow.project, "no project"))}</span>
+            <span class="pill">${escapeHtml(compact(workflow.workflow, "no workflow"))}</span>
+            <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
+            <span class="pill dim">${escapeHtml(formatBytes(entry.response_bytes))}</span>
+            <span class="pill dim">${escapeHtml(text(entry.hit_count))} hits</span>
+            <span class="pill dim">${escapeHtml(entry.updated_at)}</span>
           </div>
         `;
-        button.addEventListener("click", () => loadDetail(entry.cache_key));
+        button.addEventListener("click", () => loadDetail(entry.request_id));
         entriesEl.appendChild(button);
       }
     }
 
-    async function loadDetail(cacheKey) {
-      selectedKey = cacheKey;
+    async function loadDetail(requestId) {
+      selectedKey = requestId;
       activeTab = "request_body";
       detailEl.innerHTML = '<div class="empty">Loading detail...</div>';
       document.querySelectorAll(".entry").forEach(el => el.classList.remove("active"));
 
-      const response = await fetch(`/__proxy/cache/entry/${encodeURIComponent(cacheKey)}`);
+      const response = await fetch(`/__proxy/history/entry/${encodeURIComponent(requestId)}`);
       if (!response.ok) {
         detailEl.innerHTML = '<div class="empty error">Unable to load cache entry.</div>';
         return;
@@ -2090,31 +3264,57 @@ async def cache_ui() -> HTMLResponse:
 
     function renderDetail() {
       const item = selectedDetail;
+      const metadata = item.metadata || {};
+      const workflow = metadata.workflow || {};
+      const routing = metadata.routing || {};
       const tabs = [
         ["request_body", "Request"],
         ["response_body", "Response"],
+        ["request_headers", "Req Headers"],
         ["response_headers", "Headers"],
         ["query", "Query"],
+        ["cache", "Cache"],
         ["metadata", "Metadata"]
       ];
       const content = item[activeTab];
 
       detailEl.innerHTML = `
-        <h2>${escapeHtml(item.method)} ${escapeHtml(item.path)}</h2>
-        <div class="kv">
-          <div>Cache key</div><div>${escapeHtml(item.cache_key)}</div>
-          <div>Status</div><div>${escapeHtml(text(item.status_code))}</div>
-          <div>Content type</div><div>${escapeHtml(text(item.response_content_type))}</div>
-          <div>Response bytes</div><div>${escapeHtml(text(item.response_bytes))}</div>
-          <div>Hits</div><div>${escapeHtml(text(item.hit_count))}</div>
-          <div>Original latency</div><div>${escapeHtml(text(item.elapsed_ms_original))} ms</div>
-          <div>Created</div><div>${escapeHtml(item.created_at)}</div>
-          <div>Updated</div><div>${escapeHtml(item.updated_at)}</div>
+        <div class="detail-head">
+          <div class="detail-title-row">
+            <div>
+              <h2>${escapeHtml(item.method)} ${escapeHtml(item.path)}</h2>
+              <div class="detail-sub">${escapeHtml(compact(item.request_id))}</div>
+            </div>
+            <div class="pill ${statusClass(item.status_code)}">${escapeHtml(text(item.status_code))}</div>
+          </div>
+          <div class="entry-meta">
+            <span class="pill ${cacheStatusClass(item.cache_status)}">${escapeHtml(cacheStatusLabel(item.cache_status))}</span>
+            <span class="pill">${escapeHtml(compact(workflow.project, "no project"))}</span>
+            <span class="pill">${escapeHtml(compact(workflow.profile, "no profile"))}</span>
+            <span class="pill">${escapeHtml(compact(workflow.workflow, "no workflow"))}</span>
+            <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
+          </div>
+          <div class="kv" style="margin-top: 12px;">
+            <div class="kv-item"><div class="kv-label">Model</div><div class="kv-value">${escapeHtml(compact(item.request_body?.model, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Bytes</div><div class="kv-value">${escapeHtml(formatBytes(item.response_bytes))}</div></div>
+            <div class="kv-item"><div class="kv-label">Cache Key</div><div class="kv-value">${escapeHtml(compact(item.cache_key, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Latency</div><div class="kv-value">${escapeHtml(text(item.elapsed_ms))} ms</div></div>
+            <div class="kv-item"><div class="kv-label">Content Type</div><div class="kv-value">${escapeHtml(compact(item.response_content_type, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Trace</div><div class="kv-value">${escapeHtml(compact(workflow.trace_id, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Step</div><div class="kv-value">${escapeHtml(compact(workflow.step, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Timestamp</div><div class="kv-value">${escapeHtml(item.timestamp)}</div></div>
+          </div>
         </div>
         <div class="tabs">
           ${tabs.map(([id, label]) => `<button type="button" class="tab ${activeTab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}
         </div>
-        <pre>${escapeHtml(jsonBlock(content))}</pre>
+        <div class="payload">
+          <div class="payload-toolbar">
+            <button class="secondary" type="button" id="copyInlineJson">Copy JSON</button>
+            <button type="button" id="openJsonViewer">Open Viewer</button>
+          </div>
+          <pre>${escapeHtml(jsonBlock(content))}</pre>
+        </div>
       `;
 
       detailEl.querySelectorAll(".tab").forEach(tab => {
@@ -2123,6 +3323,43 @@ async def cache_ui() -> HTMLResponse:
           renderDetail();
         });
       });
+      document.getElementById("openJsonViewer").addEventListener("click", () => {
+        openJsonViewer(activeTab, content);
+      });
+      document.getElementById("copyInlineJson").addEventListener("click", () => {
+        copyJson(content);
+      });
+    }
+
+    function openJsonViewer(label, value) {
+      jsonModalTitleEl.textContent = `${label.replaceAll("_", " ")} - ${selectedDetail ? selectedDetail.cache_key : ""}`;
+      jsonModalContentEl.textContent = jsonBlock(value);
+      jsonModalEl.classList.add("open");
+    }
+
+    function closeJsonViewer() {
+      jsonModalEl.classList.remove("open");
+    }
+
+    async function copyJson(value) {
+      await copyText(jsonBlock(value));
+    }
+
+    async function copyText(content) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(content);
+        return;
+      }
+
+      const textarea = document.createElement("textarea");
+      textarea.value = content;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      document.execCommand("copy");
+      textarea.remove();
     }
 
     function escapeHtml(value) {
@@ -2134,15 +3371,85 @@ async def cache_ui() -> HTMLResponse:
 
     document.getElementById("filters").addEventListener("submit", event => {
       event.preventDefault();
+      activeView = "browse";
+      document.getElementById("browseView").classList.add("active");
+      document.getElementById("recentView").classList.remove("active");
+      filtersEl.classList.remove("hidden");
+      entriesEl.classList.remove("expanded");
       loadEntries();
     });
+    themeToggleEl.addEventListener("click", () => {
+      const current = document.documentElement.dataset.theme || "light";
+      applyTheme(current === "dark" ? "light" : "dark");
+    });
+    document.getElementById("browseView").addEventListener("click", () => setActiveView("browse"));
+    document.getElementById("recentView").addEventListener("click", () => setActiveView("recent"));
+    document.getElementById("clearFilters").addEventListener("click", () => {
+      for (const id of ["q", "path", "status", "cache_status", "project", "profile", "workflow", "trace_id"]) {
+        document.getElementById(id).value = "";
+      }
+      activeView = "browse";
+      document.getElementById("browseView").classList.add("active");
+      document.getElementById("recentView").classList.remove("active");
+      filtersEl.classList.remove("hidden");
+      entriesEl.classList.remove("expanded");
+      loadEntries();
+    });
+    document.getElementById("refresh").addEventListener("click", () => {
+      loadRuntimeStatus();
+      loadStats();
+      loadEntries();
+      if (selectedKey) loadDetail(selectedKey);
+    });
+    document.getElementById("clearCache").addEventListener("click", async () => {
+      const confirmed = window.confirm(
+        "Delete all stored response cache entries? Request history will be kept."
+      );
+      if (!confirmed) return;
 
+      const button = document.getElementById("clearCache");
+      button.disabled = true;
+      button.textContent = "Clearing...";
+      try {
+        const response = await fetch("/__proxy/cache/clear", { method: "POST" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        selectedKey = null;
+        selectedDetail = null;
+        detailEl.innerHTML = '<div class="empty">Cache cleared. Request history is still available in the list.</div>';
+        await loadStats();
+        await loadEntries();
+      } catch (error) {
+        detailEl.innerHTML = `<div class="empty error">Failed to clear cache: ${escapeHtml(String(error))}</div>`;
+      } finally {
+        button.disabled = false;
+        button.textContent = "Clear Cache";
+      }
+    });
+    document.getElementById("closeJson").addEventListener("click", closeJsonViewer);
+    document.getElementById("copyJson").addEventListener("click", () => {
+      copyText(jsonModalContentEl.textContent || "");
+    });
+    jsonModalEl.addEventListener("click", event => {
+      if (event.target === jsonModalEl) closeJsonViewer();
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") closeJsonViewer();
+    });
+
+    applyTheme(getPreferredTheme());
+
+    loadRuntimeStatus().catch(error => {
+      activeCallsEl.textContent = `Active calls unavailable: ${error}`;
+    });
     loadStats().catch(error => {
       statsEl.textContent = `Failed to load stats: ${error}`;
     });
     loadEntries().catch(error => {
       entriesEl.innerHTML = `<div class="empty error">Failed to load entries: ${escapeHtml(String(error))}</div>`;
     });
+    setInterval(() => {
+      loadRuntimeStatus().catch(() => {});
+    }, 3000);
   </script>
 </body>
 </html>
@@ -2387,6 +3694,14 @@ async def proxy(path: str, request: Request):
         "workflow": request_metadata["workflow"],
     }
 
+    await register_active_call(
+        request_id=request_id,
+        method=method,
+        path=proxy_path,
+        model=get_request_model_name(routed_request_body),
+        workflow=request_metadata["workflow"],
+    )
+
     try:
         # ---------------------------------------------------------------------
         # Embedding bypass:
@@ -2398,11 +3713,18 @@ async def proxy(path: str, request: Request):
             request_body=routed_request_body,
         ):
             return await forward_without_logging_or_cache(
+                request_id=request_id,
+                timestamp=timestamp,
+                started=started,
                 method=method,
+                proxy_path=proxy_path,
                 target_url=target_url,
                 query_params=query_params,
                 raw_body=upstream_body,
                 request_headers=request_headers_raw,
+                request_headers_redacted=request_headers,
+                request_body=routed_request_body,
+                metadata=request_metadata,
             )
 
         # ---------------------------------------------------------------------
@@ -2467,6 +3789,22 @@ async def proxy(path: str, request: Request):
                     )
 
                     await append_readable_log(readable_entry)
+                    await append_history(
+                        request_id=request_id,
+                        timestamp=timestamp,
+                        method=method,
+                        path=proxy_path,
+                        query=query_params,
+                        request_headers=request_headers,
+                        request_body=routed_request_body,
+                        status_code=cached["status_code"],
+                        response_headers=response_headers,
+                        response_content=cached["response_content"],
+                        response_content_type=response_content_type,
+                        elapsed_ms=elapsed_ms,
+                        cache_info=cache_info,
+                        metadata=request_metadata,
+                    )
 
                     return Response(
                         content=cached["response_content"],
@@ -2559,6 +3897,22 @@ async def proxy(path: str, request: Request):
         )
 
         await append_readable_log(readable_entry)
+        await append_history(
+            request_id=request_id,
+            timestamp=timestamp,
+            method=method,
+            path=proxy_path,
+            query=query_params,
+            request_headers=request_headers,
+            request_body=routed_request_body,
+            status_code=status_code,
+            response_headers=response_headers,
+            response_content=response_content,
+            response_content_type=response_content_type,
+            elapsed_ms=elapsed_ms,
+            cache_info=cache_info,
+            metadata=request_metadata,
+        )
 
         return Response(
             content=response_content,
@@ -2599,8 +3953,28 @@ async def proxy(path: str, request: Request):
         )
 
         await append_readable_log(readable_entry)
+        await append_history(
+            request_id=request_id,
+            timestamp=timestamp,
+            method=method,
+            path=proxy_path,
+            query=query_params,
+            request_headers=request_headers,
+            request_body=routed_request_body,
+            status_code=502,
+            response_headers={},
+            response_content=stable_json(error_body).encode("utf-8"),
+            response_content_type="application/json",
+            elapsed_ms=elapsed_ms,
+            cache_info=cache_info,
+            metadata=request_metadata,
+            error=repr(exc),
+        )
 
         return JSONResponse(
             status_code=502,
             content=error_body,
         )
+
+    finally:
+        await unregister_active_call(request_id)

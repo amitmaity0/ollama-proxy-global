@@ -23,6 +23,8 @@ routing.json
 .DS_Store
 .idea/
 .vscode/
+*.swp
+.*.swp
 
 # Test/build artifacts
 .pytest_cache/
