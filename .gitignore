@@ -25,6 +25,7 @@ routing.json
 .vscode/
 *.swp
 .*.swp
+AGENTS.md
 
 # Test/build artifacts
 .pytest_cache/
