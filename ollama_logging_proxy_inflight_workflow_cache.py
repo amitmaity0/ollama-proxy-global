@@ -3236,8 +3236,8 @@ async def cache_ui() -> HTMLResponse:
             <span class="pill">${escapeHtml(compact(workflow.workflow, "no workflow"))}</span>
             <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
             <span class="pill dim">${escapeHtml(formatBytes(entry.response_bytes))}</span>
-            <span class="pill dim">${escapeHtml(text(entry.hit_count))} hits</span>
-            <span class="pill dim">${escapeHtml(entry.updated_at)}</span>
+            <span class="pill dim">${escapeHtml(text(entry.elapsed_ms))} ms</span>
+            <span class="pill dim">${escapeHtml(entry.timestamp)}</span>
           </div>
         `;
         button.addEventListener("click", () => loadDetail(entry.request_id));
@@ -3363,7 +3363,7 @@ async def cache_ui() -> HTMLResponse:
     }
 
     function escapeHtml(value) {
-      return value
+      return String(value ?? "")
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;");
