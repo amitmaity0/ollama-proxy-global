@@ -11,7 +11,7 @@ export OLLAMA_PROXY_WORKFLOW_CACHE_KEY_HEADER="x-ollama-proxy-workflow-cache-key
 
 # Optional model routing. Copy routing.json.example to routing.json, edit model
 # names for your local Ollama install, then uncomment this line:
-# export OLLAMA_PROXY_ROUTING_CONFIG="./routing.json"
+export OLLAMA_PROXY_ROUTING_CONFIG="./routing.json"
 
 venv/bin/uvicorn ollama_logging_proxy_inflight_workflow_cache:app --host 0.0.0.0 --port 11438
 

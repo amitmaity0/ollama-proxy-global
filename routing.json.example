@@ -1,6 +1,19 @@
 {
   "enabled": true,
   "default_model": null,
+  "upstreams": {
+    "default": {
+      "base_url": "http://localhost:11434"
+    },
+    "qwen-coder": {
+      "base_url": "http://localhost:6080/v1",
+      "api_key": "dummy"
+    },
+    "nemotron": {
+      "base_url": "http://localhost:9001/v1",
+      "api_key": "dummy"
+    }
+  },
   "profiles": {
     "support-remediation": {
       "default_model": "qwen2.5:7b",
@@ -10,7 +23,9 @@
           "when": {
             "json_mode": true
           },
-          "model": "qwen2.5:7b"
+          "action": {
+            "model": "qwen2.5:7b"
+          }
         }
       ]
     },
@@ -22,7 +37,9 @@
           "when": {
             "min_prompt_chars": 30000
           },
-          "model": "qwen2.5-coder:32b"
+          "action": {
+            "model": "qwen2.5-coder:32b"
+          }
         }
       ]
     },
@@ -34,7 +51,9 @@
           "when": {
             "json_mode": true
           },
-          "model": "qwen2.5:14b"
+          "action": {
+            "model": "qwen2.5:14b"
+          }
         }
       ]
     },
@@ -44,25 +63,60 @@
   },
   "rules": [
     {
+      "name": "qwen-coder",
+      "when": {
+        "requested_model": "openai/Qwen3-Coder-Next"
+      },
+      "action": {
+        "upstream": "qwen-coder",
+        "model": "openai/Qwen3-Coder-Next"
+      }
+    },
+    {
+      "name": "nemotron",
+      "when": {
+        "requested_model": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B"
+      },
+      "action": {
+        "upstream": "nemotron",
+        "model": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B"
+      }
+    },
+    {
+      "name": "default-ollama-fallback",
+      "when": {
+        "requested_model": "gemma3:12b"
+      },
+      "action": {
+        "model": "gemma3:12b"
+      }
+    },
+    {
       "name": "embedding-requests",
       "when": {
         "embedding": true
       },
-      "model": "nomic-embed-text"
+      "action": {
+        "model": "nomic-embed-text"
+      }
     },
     {
       "name": "json-output",
       "when": {
         "json_mode": true
       },
-      "model": "qwen2.5:7b"
+      "action": {
+        "model": "qwen2.5:7b"
+      }
     },
     {
       "name": "long-context",
       "when": {
         "min_prompt_chars": 40000
       },
-      "model": "qwen2.5:32b"
+      "action": {
+        "model": "qwen2.5:32b"
+      }
     },
     {
       "name": "openai-chat",
@@ -70,7 +124,10 @@
         "path_prefix": "/v1/chat/completions",
         "request_style": "openai"
       },
-      "model": "qwen2.5-coder:7b"
+      "action": {
+        "upstream": "qwen-coder",
+        "model": "qwen2.5-coder:7b"
+      }
     }
   ]
 }

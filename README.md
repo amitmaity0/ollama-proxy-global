@@ -1,9 +1,9 @@
 # Ollama Logging Proxy With Cache
 
-Small FastAPI proxy for Ollama-compatible APIs. It forwards requests to an
-Ollama server, writes readable request/response logs, optionally caches model
-responses in SQLite, deduplicates identical in-flight cache misses, and exposes a
-simple cache browser UI.
+Small FastAPI proxy for Ollama-compatible APIs. It forwards requests to a
+configured upstream, writes readable request/response logs, optionally caches
+model responses in SQLite, deduplicates identical in-flight cache misses, and
+exposes a simple cache browser UI.
 
 ## Files
 
@@ -35,7 +35,8 @@ http://127.0.0.1:11438
 ```
 
 Point an Ollama-compatible client at that URL instead of the Ollama server. The
-proxy forwards traffic to `OLLAMA_BASE_URL`, which defaults in `run.sh` to:
+proxy forwards traffic to the default upstream, which uses `OLLAMA_BASE_URL`
+and defaults in `run.sh` to:
 
 ```text
 http://127.0.0.1:11434
@@ -117,15 +118,15 @@ are stripped before the upstream Ollama request.
 
 ## Model Routing
 
-The proxy can optionally route requests to different Ollama models before
-forwarding them upstream. Routing is disabled unless a config is supplied and the
-config has `"enabled": true`.
+The proxy can optionally route requests to different models and upstreams before
+forwarding them upstream. Routing is disabled unless a config is supplied and
+the config has `"enabled": true`.
 
 To enable routing:
 
 ```sh
 cp routing.json.example routing.json
-# Edit routing.json model names for your local Ollama install.
+# Edit routing.json upstream URLs, api keys, and model names for your install.
 export OLLAMA_PROXY_ROUTING_CONFIG="./routing.json"
 ./run.sh
 ```
@@ -137,11 +138,14 @@ export OLLAMA_PROXY_ROUTING_CONFIG_JSON='{"enabled":true,"rules":[]}'
 ```
 
 Routing happens before embedding bypass, cache key construction, cache lookup,
-and upstream forwarding. If a rule selects a different model, the request body is
-rewritten before it is sent to Ollama. The cache key is built from that routed
-upstream body, so responses are not reused across different selected models.
+and upstream forwarding. If a rule selects a different model, the request body
+is rewritten before it is sent upstream. If a rule selects an upstream, the
+proxy forwards to that named upstream and injects its `api_key` as a bearer
+token. When `upstream` is omitted, the proxy uses the default upstream. If a
+rule references an unknown upstream, the proxy logs a warning and falls back to
+the default upstream instead of failing the request.
 
-Example rule:
+Rules can keep the old shape:
 
 ```json
 {
@@ -152,6 +156,39 @@ Example rule:
   "model": "qwen2.5:7b"
 }
 ```
+
+Or use the new explicit action block:
+
+```json
+{
+  "name": "qwen-coder",
+  "when": {
+    "requested_model": "openai/Qwen3-Coder-Next"
+  },
+  "action": {
+    "upstream": "qwen-coder",
+    "model": "openai/Qwen3-Coder-Next"
+  }
+}
+```
+
+Top-level `upstreams` entries define the default Ollama server plus any
+OpenAI-compatible alternates:
+
+```json
+{
+  "upstreams": {
+    "default": { "base_url": "http://localhost:11434" },
+    "qwen-coder": {
+      "base_url": "http://localhost:6080/v1",
+      "api_key": "dummy"
+    }
+  }
+}
+```
+
+If you omit `upstream` on a rule that matches a normal Ollama model, the request
+goes to the default upstream automatically.
 
 Profiles let a project or workflow family carry its own default model and rules.
 The active profile comes from `x-ollama-proxy-profile`; if no profile is set, the
@@ -198,9 +235,10 @@ Supported `when` fields:
 | `max_prompt_chars` | Maximum estimated prompt character count. |
 
 The first matching rule wins. A rule can set the model either as `"model"` or as
-`"action": {"model": "..."}`. If no rule matches, `default_model` is used when
-set. Routing decisions are included in the readable log under cache metadata and
-reported in `/__proxy/health`.
+`"action": {"model": "..."}`. It can also set `upstream` in the same way.
+If no rule matches, `default_model` is used when set. Routing decisions are
+included in the readable log under cache metadata and reported in
+`/__proxy/health`.
 
 ## Workflow Metadata
 
@@ -309,6 +347,9 @@ Common settings:
 | `OLLAMA_PROXY_POOL_TIMEOUT` | `10` |
 | `OLLAMA_PROXY_ROUTING_CONFIG` | unset |
 | `OLLAMA_PROXY_ROUTING_CONFIG_JSON` | unset |
+
+When routing is enabled, the `upstreams.default.base_url` entry takes precedence
+over `OLLAMA_BASE_URL` for the default upstream.
 
 ## Development Checks
 

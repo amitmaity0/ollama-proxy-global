@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -8,6 +9,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 from typing import Any
 
 import httpx
@@ -153,6 +155,7 @@ ROUTING_CONFIG_PATH = os.getenv("OLLAMA_PROXY_ROUTING_CONFIG", "").strip()
 ROUTING_CONFIG_JSON = os.getenv("OLLAMA_PROXY_ROUTING_CONFIG_JSON", "").strip()
 
 app = FastAPI(title="Ollama Readable Logging Proxy With Response Cache")
+logger = logging.getLogger(__name__)
 
 log_lock = asyncio.Lock()
 cache_lock = asyncio.Lock()
@@ -310,6 +313,24 @@ def filter_upstream_request_headers(headers: dict[str, str]) -> dict[str, str]:
         for key, value in headers.items()
         if key.lower() not in blocked
     }
+
+
+def build_target_url(base_url: str, path: str) -> str:
+    split = urlsplit(base_url.rstrip("/"))
+    base_path = split.path.rstrip("/")
+    request_path = f"/{path.lstrip('/')}"
+
+    if base_path and base_path != "/":
+        if request_path == base_path:
+            request_path = "/"
+        elif request_path.startswith(f"{base_path}/"):
+            request_path = request_path[len(base_path) :]
+
+    joined_path = f"{base_path}{request_path}"
+    if not joined_path.startswith("/"):
+        joined_path = f"/{joined_path}"
+
+    return urlunsplit((split.scheme, split.netloc, joined_path, "", ""))
 
 
 def filter_downstream_response_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -482,6 +503,9 @@ class RoutingDecision:
     profile: str | None
     original_model: str | None
     selected_model: str | None
+    requested_upstream: str | None
+    selected_upstream: str
+    selected_upstream_base_url: str
     reasons: list[str]
     applied: bool
 
@@ -491,24 +515,42 @@ def load_routing_config() -> dict[str, Any]:
         "enabled": False,
         "default_model": None,
         "rules": [],
+        "profiles": {},
+        "upstreams": {
+            "default": {
+                "base_url": OLLAMA_BASE_URL,
+            }
+        },
     }
+
+    loaded: dict[str, Any] | None = None
 
     if ROUTING_CONFIG_JSON:
         try:
-            loaded = json.loads(ROUTING_CONFIG_JSON)
-            if isinstance(loaded, dict):
-                return {**config, **loaded}
+            parsed = json.loads(ROUTING_CONFIG_JSON)
+            if isinstance(parsed, dict):
+                loaded = parsed
+            else:
+                return {
+                    **config,
+                    "load_error": "invalid_OLLAMA_PROXY_ROUTING_CONFIG_JSON",
+                }
         except Exception:
             return {
                 **config,
                 "load_error": "invalid_OLLAMA_PROXY_ROUTING_CONFIG_JSON",
             }
-
-    if ROUTING_CONFIG_PATH:
+    elif ROUTING_CONFIG_PATH:
         try:
-            loaded = json.loads(Path(ROUTING_CONFIG_PATH).read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                return {**config, **loaded}
+            parsed = json.loads(Path(ROUTING_CONFIG_PATH).read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                loaded = parsed
+            else:
+                return {
+                    **config,
+                    "load_error": "routing_config_invalid_json:ValueError",
+                    "config_path": ROUTING_CONFIG_PATH,
+                }
         except FileNotFoundError:
             return {
                 **config,
@@ -522,7 +564,40 @@ def load_routing_config() -> dict[str, Any]:
                 "config_path": ROUTING_CONFIG_PATH,
             }
 
-    return config
+    if loaded is None:
+        return config
+
+    merged = {**config, **loaded}
+
+    normalized_upstreams: dict[str, dict[str, Any]] = {
+        "default": {
+            "base_url": OLLAMA_BASE_URL,
+        }
+    }
+
+    raw_upstreams = loaded.get("upstreams")
+    if isinstance(raw_upstreams, dict):
+        for name, upstream_config in raw_upstreams.items():
+            if not isinstance(name, str) or not isinstance(upstream_config, dict):
+                continue
+
+            base_url = upstream_config.get("base_url")
+            base_url_text = str(base_url).strip() if base_url is not None else ""
+            if not base_url_text:
+                continue
+
+            normalized_entry: dict[str, Any] = {
+                "base_url": base_url_text.rstrip("/"),
+            }
+
+            api_key = upstream_config.get("api_key")
+            if api_key is not None and str(api_key).strip():
+                normalized_entry["api_key"] = str(api_key).strip()
+
+            normalized_upstreams[name] = normalized_entry
+
+    merged["upstreams"] = normalized_upstreams
+    return merged
 
 
 ROUTING_CONFIG = load_routing_config()
@@ -735,6 +810,92 @@ def get_effective_default_model(profile: str | None) -> Any:
     return ROUTING_CONFIG.get("default_model")
 
 
+def get_routing_upstreams() -> dict[str, dict[str, Any]]:
+    upstreams = ROUTING_CONFIG.get("upstreams")
+    if isinstance(upstreams, dict):
+        return {
+            str(name): config
+            for name, config in upstreams.items()
+            if isinstance(name, str) and isinstance(config, dict)
+        }
+
+    return {"default": {"base_url": OLLAMA_BASE_URL}}
+
+
+def get_default_upstream_base_url() -> str:
+    upstreams = get_routing_upstreams()
+    default_upstream = upstreams.get("default")
+    if isinstance(default_upstream, dict):
+        base_url = default_upstream.get("base_url")
+        if base_url is not None and str(base_url).strip():
+            return str(base_url).strip().rstrip("/")
+
+    return OLLAMA_BASE_URL
+
+
+def get_upstream_auth_token(upstream_name: str | None) -> str | None:
+    upstreams = get_routing_upstreams()
+    effective_name = (upstream_name or "default").strip() or "default"
+    upstream_config = upstreams.get(effective_name) or upstreams.get("default")
+
+    if not isinstance(upstream_config, dict):
+        return None
+
+    api_key = upstream_config.get("api_key")
+    if api_key is None:
+        return None
+
+    api_key_text = str(api_key).strip()
+    return api_key_text or None
+
+
+def get_upstream_base_url(upstream_name: str | None) -> tuple[str, str, str | None]:
+    upstreams = get_routing_upstreams()
+    default_base_url = get_default_upstream_base_url()
+    requested_name = (upstream_name or "default").strip() or "default"
+
+    upstream_config = upstreams.get(requested_name)
+    if not isinstance(upstream_config, dict):
+        if upstream_name:
+            logger.warning(
+                "Unknown upstream %r referenced by routing; falling back to default upstream %s",
+                upstream_name,
+                default_base_url,
+            )
+            return "default", default_base_url, f"unknown_upstream={upstream_name}"
+
+        return "default", default_base_url, None
+
+    base_url = upstream_config.get("base_url")
+    base_url_text = str(base_url).strip() if base_url is not None else ""
+    if not base_url_text:
+        if upstream_name:
+            logger.warning(
+                "Upstream %r has no usable base_url; falling back to default upstream %s",
+                upstream_name,
+                default_base_url,
+            )
+            return "default", default_base_url, f"invalid_upstream={upstream_name}"
+
+        return "default", default_base_url, None
+
+    return requested_name, base_url_text.rstrip("/"), None
+
+
+def get_upstream_summaries() -> dict[str, dict[str, str]]:
+    summaries: dict[str, dict[str, str]] = {}
+    for name, upstream_config in get_routing_upstreams().items():
+        base_url = upstream_config.get("base_url")
+        if base_url is None:
+            continue
+
+        summaries[name] = {
+            "base_url": str(base_url),
+        }
+
+    return summaries
+
+
 def _rule_matches(
     *,
     rule: dict[str, Any],
@@ -827,6 +988,8 @@ def _rule_matches(
 
 
 def select_routing_decision(normalized: NormalizedRequest) -> RoutingDecision:
+    default_upstream_name, default_upstream_base_url, _ = get_upstream_base_url(None)
+
     if not routing_is_enabled():
         return RoutingDecision(
             enabled=False,
@@ -834,6 +997,9 @@ def select_routing_decision(normalized: NormalizedRequest) -> RoutingDecision:
             profile=normalized.profile,
             original_model=normalized.requested_model,
             selected_model=normalized.requested_model,
+            requested_upstream=None,
+            selected_upstream=default_upstream_name,
+            selected_upstream_base_url=default_upstream_base_url,
             reasons=[],
             applied=False,
         )
@@ -845,9 +1011,12 @@ def select_routing_decision(normalized: NormalizedRequest) -> RoutingDecision:
         if not matched:
             continue
 
+        action = rule.get("action")
+        action_dict = action if isinstance(action, dict) else {}
+
         selected_model = rule.get("model")
-        if selected_model is None and isinstance(rule.get("action"), dict):
-            selected_model = rule["action"].get("model")
+        if selected_model is None:
+            selected_model = action_dict.get("model")
 
         selected_model_str = (
             str(selected_model).strip()
@@ -855,15 +1024,40 @@ def select_routing_decision(normalized: NormalizedRequest) -> RoutingDecision:
             else normalized.requested_model
         )
 
+        requested_upstream = rule.get("upstream")
+        if requested_upstream is None:
+            requested_upstream = action_dict.get("upstream")
+
+        requested_upstream_str = (
+            str(requested_upstream).strip()
+            if requested_upstream is not None and str(requested_upstream).strip()
+            else None
+        )
+        selected_upstream, selected_upstream_base_url, upstream_warning = (
+            get_upstream_base_url(requested_upstream_str)
+        )
+
         rule_name = str(rule.get("name") or f"rule_{index}")
+        reasons = reasons or [f"matched_rule={rule_name}"]
+        if requested_upstream_str:
+            reasons.append(f"requested_upstream={requested_upstream_str}")
+        if upstream_warning:
+            reasons.append(upstream_warning)
+
         return RoutingDecision(
             enabled=True,
             rule=rule_name,
             profile=normalized.profile,
             original_model=normalized.requested_model,
             selected_model=selected_model_str,
-            reasons=reasons or [f"matched_rule={rule_name}"],
-            applied=selected_model_str != normalized.requested_model,
+            requested_upstream=requested_upstream_str,
+            selected_upstream=selected_upstream,
+            selected_upstream_base_url=selected_upstream_base_url,
+            reasons=reasons,
+            applied=(
+                selected_model_str != normalized.requested_model
+                or selected_upstream_base_url != default_upstream_base_url
+            ),
         )
 
     default_model = get_effective_default_model(normalized.profile)
@@ -879,6 +1073,9 @@ def select_routing_decision(normalized: NormalizedRequest) -> RoutingDecision:
         profile=normalized.profile,
         original_model=normalized.requested_model,
         selected_model=selected_default,
+        requested_upstream=None,
+        selected_upstream=default_upstream_name,
+        selected_upstream_base_url=default_upstream_base_url,
         reasons=["default_model"] if selected_default != normalized.requested_model else [],
         applied=selected_default != normalized.requested_model,
     )
@@ -907,6 +1104,7 @@ async def forward_without_logging_or_cache(
     started: float,
     method: str,
     proxy_path: str,
+    target_base_url: str,
     target_url: str,
     query_params: dict[str, Any],
     raw_body: bytes,
@@ -914,15 +1112,21 @@ async def forward_without_logging_or_cache(
     request_headers_redacted: dict[str, str],
     request_body: Any,
     metadata: dict[str, Any],
+    upstream_name: str | None,
 ) -> Response:
     try:
+        upstream_headers = filter_upstream_request_headers(request_headers)
+        upstream_auth_token = get_upstream_auth_token(upstream_name)
+        if upstream_auth_token:
+            upstream_headers["Authorization"] = f"Bearer {upstream_auth_token}"
+
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             upstream_response = await client.request(
                 method=method,
                 url=target_url,
                 params=query_params,
                 content=raw_body,
-                headers=filter_upstream_request_headers(request_headers),
+                headers=upstream_headers,
             )
 
         response_content_type = upstream_response.headers.get("content-type")
@@ -971,12 +1175,13 @@ async def forward_without_logging_or_cache(
         error_body = {
             "error": "Ollama proxy failed during bypass forwarding",
             "detail": repr(exc),
-            "ollama_base_url": OLLAMA_BASE_URL,
+            "upstream_base_url": target_base_url,
             "target_url": target_url,
             "hint": (
-                "Check OLLAMA_BASE_URL. If proxy and Ollama are on the same "
-                "machine, use http://127.0.0.1:11434. Also check for typos "
-                "such as m4.lcoal instead of m4.local."
+                "Check the configured upstream base URL. If proxy and the "
+                "default Ollama server are on the same machine, use "
+                "http://127.0.0.1:11434. Also check for typos such as "
+                "m4.lcoal instead of m4.local."
             ),
         }
         await append_history(
@@ -1825,7 +2030,7 @@ async def health() -> JSONResponse:
             "brand_name": APP_BRAND_NAME,
             "version": APP_VERSION,
             "github_url": APP_GITHUB_URL,
-            "ollama_base_url": OLLAMA_BASE_URL,
+            "ollama_base_url": get_default_upstream_base_url(),
             "cache_mode": CACHE_MODE,
             "cache_enabled": cache_is_enabled(),
             "cache_db": str(CACHE_DB),
@@ -1852,6 +2057,7 @@ async def health() -> JSONResponse:
                 if isinstance(ROUTING_CONFIG.get("profiles"), dict)
                 else 0,
                 "default_model": ROUTING_CONFIG.get("default_model"),
+                "upstreams": get_upstream_summaries(),
             },
             "workflow_headers": {
                 "project": PROJECT_HEADER,
@@ -3484,14 +3690,20 @@ async def call_upstream(
     query_params: dict[str, Any],
     upstream_body: bytes,
     request_headers_raw: dict[str, str],
+    upstream_name: str | None,
 ) -> dict[str, Any]:
+    upstream_headers = filter_upstream_request_headers(request_headers_raw)
+    upstream_auth_token = get_upstream_auth_token(upstream_name)
+    if upstream_auth_token:
+        upstream_headers["Authorization"] = f"Bearer {upstream_auth_token}"
+
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         upstream_response = await client.request(
             method=method,
             url=target_url,
             params=query_params,
             content=upstream_body,
-            headers=filter_upstream_request_headers(request_headers_raw),
+            headers=upstream_headers,
         )
 
     return {
@@ -3512,6 +3724,7 @@ async def call_upstream_validate_and_maybe_store(
     request_body: Any,
     upstream_body: bytes,
     request_headers_raw: dict[str, str],
+    upstream_name: str | None,
     is_cacheable: bool,
     metadata: dict[str, Any],
     task_started: float,
@@ -3522,6 +3735,7 @@ async def call_upstream_validate_and_maybe_store(
         query_params=query_params,
         upstream_body=upstream_body,
         request_headers_raw=request_headers_raw,
+        upstream_name=upstream_name,
     )
 
     elapsed_ms_original = round((time.time() - task_started) * 1000, 2)
@@ -3640,7 +3854,6 @@ async def proxy(path: str, request: Request):
 
     method = request.method
     proxy_path = f"/{path}"
-    target_url = f"{OLLAMA_BASE_URL}/{path}"
 
     request_headers_raw = dict(request.headers)
     request_headers = redact_headers(request_headers_raw)
@@ -3657,6 +3870,8 @@ async def proxy(path: str, request: Request):
         request_body=request_body,
         decision=routing_decision,
     )
+    target_base_url = routing_decision.selected_upstream_base_url or OLLAMA_BASE_URL
+    target_url = build_target_url(target_base_url, path)
     upstream_body = build_upstream_body(
         raw_body=raw_body,
         request_body=routed_request_body,
@@ -3718,6 +3933,7 @@ async def proxy(path: str, request: Request):
                 started=started,
                 method=method,
                 proxy_path=proxy_path,
+                target_base_url=target_base_url,
                 target_url=target_url,
                 query_params=query_params,
                 raw_body=upstream_body,
@@ -3725,6 +3941,7 @@ async def proxy(path: str, request: Request):
                 request_headers_redacted=request_headers,
                 request_body=routed_request_body,
                 metadata=request_metadata,
+                upstream_name=routing_decision.selected_upstream,
             )
 
         # ---------------------------------------------------------------------
@@ -3828,6 +4045,7 @@ async def proxy(path: str, request: Request):
                 request_body=routed_request_body,
                 upstream_body=upstream_body,
                 request_headers_raw=request_headers_raw,
+                upstream_name=routing_decision.selected_upstream,
                 is_cacheable=is_cacheable,
                 metadata=request_metadata,
                 task_started=time.time(),

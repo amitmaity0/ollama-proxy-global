@@ -1,0 +1,245 @@
+Title:
+Add Named Upstream Routing with Default Ollama Fallback
+
+Background
+----------
+
+The proxy currently forwards all requests to a single configured upstream (normally Ollama on localhost:11434) and supports routing rules that can rewrite the requested model.
+
+We want to extend the routing system so that routing rules can optionally override the upstream endpoint while preserving complete backward compatibility.
+
+Goals
+-----
+
+1. Preserve existing behavior for all current users.
+2. Continue using Ollama on http://localhost:11434 as the default upstream.
+3. Allow specific models to be routed to alternate OpenAI-compatible servers.
+4. Keep routing.json simple and maintainable.
+5. Do not change any existing APIs unless required for backward compatibility.
+
+Environment
+-----------
+
+Default Ollama server
+    http://localhost:11434
+
+Additional OpenAI-compatible servers
+
+Qwen Coder
+    http://localhost:6080/v1
+    model:
+        openai/Qwen3-Coder-Next
+
+Nemotron
+    http://localhost:9001/v1
+    model:
+        unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B
+
+Default Ollama models
+
+gpt-oss:20b
+qwen3-vl:8b
+gemma3:12b
+gemma4:26b-mlx
+qwen3.6:27b-mlx
+bge-m3:latest
+llama3.2:3b
+phi4-mini-reasoning:3.8b
+gemma3:4b
+
+Required Design
+---------------
+
+Introduce named upstreams.
+
+Routing rules should be able to select:
+
+- upstream
+- model
+
+If upstream is omitted, continue using the existing default upstream.
+
+Example configuration
+
+{
+  "upstreams": {
+    "default": {
+      "base_url": "http://localhost:11434"
+    },
+
+    "qwen-coder": {
+      "base_url": "http://localhost:6080/v1",
+      "api_key": "dummy"
+    },
+
+    "nemotron": {
+      "base_url": "http://localhost:9001/v1",
+      "api_key": "dummy"
+    }
+  }
+}
+
+Routing example
+
+{
+  "enabled": true,
+
+  "rules": [
+
+    {
+      "name": "Qwen Coder",
+      "when": {
+        "requested_model": "openai/Qwen3-Coder-Next"
+      },
+      "action": {
+        "upstream": "qwen-coder",
+        "model": "openai/Qwen3-Coder-Next"
+      }
+    },
+
+    {
+      "name": "Nemotron",
+      "when": {
+        "requested_model": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B"
+      },
+      "action": {
+        "upstream": "nemotron",
+        "model": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B"
+      }
+    }
+
+  ]
+}
+
+Behavior
+--------
+
+Incoming request:
+
+model=openai/Qwen3-Coder-Next
+
+↓
+
+Route to
+
+http://localhost:6080/v1
+
+Incoming request:
+
+model=unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B
+
+↓
+
+Route to
+
+http://localhost:9001/v1
+
+Incoming request:
+
+model=gemma3:12b
+
+↓
+
+No routing rule matches
+
+↓
+
+Automatically use
+
+http://localhost:11434
+
+No routing rule should be required for normal Ollama models.
+
+Implementation Requirements
+---------------------------
+
+1. Keep existing routing.json files working unchanged.
+
+2. Existing rules that only specify
+
+    model
+
+must continue to function.
+
+3. Upstream override is optional.
+
+4. If an unknown upstream is referenced
+
+- log a warning
+- fall back to default upstream
+
+Do not fail the request.
+
+5. Routing precedence remains unchanged.
+
+First matching rule wins.
+
+6. Preserve all existing features
+
+- caching
+- logging
+- workflow
+- metrics
+- authentication
+- OpenAI compatibility
+
+7. Streaming support is NOT part of this task.
+
+Do not modify streaming behavior.
+
+Code Changes
+------------
+
+Update:
+
+- routing configuration parser
+- routing models
+- routing matcher
+- request forwarding
+- configuration validation
+
+Documentation
+-------------
+
+Update:
+
+routing.json.example
+
+Add examples for:
+
+- default upstream
+- named upstreams
+- Qwen routing
+- Nemotron routing
+- default fallback behavior
+
+Acceptance Tests
+----------------
+
+✓ Request for openai/Qwen3-Coder-Next reaches localhost:6080
+
+✓ Request for unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B reaches localhost:9001
+
+✓ Request for gemma3:12b reaches localhost:11434
+
+✓ Request for llama3.2:3b reaches localhost:11434
+
+✓ Existing routing.json files still work
+
+✓ Existing users require zero configuration changes
+
+✓ Unknown upstream logs warning and falls back to default upstream
+
+Non-Goals
+---------
+
+Do not implement:
+
+- load balancing
+- failover
+- retries
+- streaming passthrough
+- weighted routing
+- health checks
+
+Those will be implemented in future tasks.
