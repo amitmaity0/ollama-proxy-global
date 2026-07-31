@@ -1135,33 +1135,34 @@ async def forward_without_logging_or_cache(
             dict(upstream_response.headers)
         )
 
-        await append_history(
-            request_id=request_id,
-            timestamp=timestamp,
-            method=method,
-            path=proxy_path,
-            query=query_params,
-            request_headers=request_headers_redacted,
-            request_body=request_body,
-            status_code=upstream_response.status_code,
-            response_headers=redact_headers(response_headers),
-            response_content=upstream_response.content,
-            response_content_type=response_content_type,
-            elapsed_ms=elapsed_ms,
-            cache_info={
-                "enabled": cache_is_enabled(),
-                "mode": CACHE_MODE,
-                "path_cacheable": False,
-                "hit": False,
-                "stored": False,
-                "cache_key": None,
-                "bypass": "embedding",
-                "workflow": metadata.get("workflow"),
-                "routing": metadata.get("routing"),
-            },
-            metadata=metadata,
-            bypass=True,
-        )
+        if should_record_history(proxy_path, method):
+            await append_history(
+                request_id=request_id,
+                timestamp=timestamp,
+                method=method,
+                path=proxy_path,
+                query=query_params,
+                request_headers=request_headers_redacted,
+                request_body=request_body,
+                status_code=upstream_response.status_code,
+                response_headers=redact_headers(response_headers),
+                response_content=upstream_response.content,
+                response_content_type=response_content_type,
+                elapsed_ms=elapsed_ms,
+                cache_info={
+                    "enabled": cache_is_enabled(),
+                    "mode": CACHE_MODE,
+                    "path_cacheable": False,
+                    "hit": False,
+                    "stored": False,
+                    "cache_key": None,
+                    "bypass": "embedding",
+                    "workflow": metadata.get("workflow"),
+                    "routing": metadata.get("routing"),
+                },
+                metadata=metadata,
+                bypass=True,
+            )
 
         return Response(
             content=upstream_response.content,
@@ -1184,34 +1185,35 @@ async def forward_without_logging_or_cache(
                 "m4.lcoal instead of m4.local."
             ),
         }
-        await append_history(
-            request_id=request_id,
-            timestamp=timestamp,
-            method=method,
-            path=proxy_path,
-            query=query_params,
-            request_headers=request_headers_redacted,
-            request_body=request_body,
-            status_code=502,
-            response_headers={},
-            response_content=stable_json(error_body).encode("utf-8"),
-            response_content_type="application/json",
-            elapsed_ms=elapsed_ms,
-            cache_info={
-                "enabled": cache_is_enabled(),
-                "mode": CACHE_MODE,
-                "path_cacheable": False,
-                "hit": False,
-                "stored": False,
-                "cache_key": None,
-                "bypass": "embedding",
-                "workflow": metadata.get("workflow"),
-                "routing": metadata.get("routing"),
-            },
-            metadata=metadata,
-            error=repr(exc),
-            bypass=True,
-        )
+        if should_record_history(proxy_path, method):
+            await append_history(
+                request_id=request_id,
+                timestamp=timestamp,
+                method=method,
+                path=proxy_path,
+                query=query_params,
+                request_headers=request_headers_redacted,
+                request_body=request_body,
+                status_code=502,
+                response_headers={},
+                response_content=stable_json(error_body).encode("utf-8"),
+                response_content_type="application/json",
+                elapsed_ms=elapsed_ms,
+                cache_info={
+                    "enabled": cache_is_enabled(),
+                    "mode": CACHE_MODE,
+                    "path_cacheable": False,
+                    "hit": False,
+                    "stored": False,
+                    "cache_key": None,
+                    "bypass": "embedding",
+                    "workflow": metadata.get("workflow"),
+                    "routing": metadata.get("routing"),
+                },
+                metadata=metadata,
+                error=repr(exc),
+                bypass=True,
+            )
         return JSONResponse(
             status_code=502,
             content=error_body,
@@ -1304,6 +1306,10 @@ def path_is_cacheable(path: str, method: str) -> bool:
         return False
 
     return any(path.startswith(prefix) for prefix in CACHE_ENABLED_PATH_PREFIXES)
+
+
+def should_record_history(path: str, method: str) -> bool:
+    return path_is_cacheable(path, method)
 
 
 def cache_is_enabled() -> bool:
@@ -3146,11 +3152,12 @@ async def cache_ui() -> HTMLResponse:
         <h1>Ollama Proxy Cache</h1>
         <div class="subtitle">Inspectable LLM calls, routed models, workflow traces, and replayable payloads.</div>
       </div>
-      <div class="actions">
-        <button class="secondary" type="button" id="themeToggle">Dark</button>
-        <button class="secondary" type="button" id="refresh">Refresh</button>
-        <button class="danger" type="button" id="clearCache">Clear Cache</button>
-      </div>
+  <div class="actions">
+      <button class="secondary" type="button" id="themeToggle">Dark</button>
+      <button class="secondary" type="button" id="refresh">Refresh</button>
+      <button class="danger" type="button" id="clearCache">Clear Cache</button>
+      <button class="danger" type="button" id="clearHistory">Delete History</button>
+    </div>
     </div>
     <div class="metric-grid" id="stats">
       <div class="metric"><div class="metric-label">History</div><div class="metric-value">Loading</div></div>
@@ -3291,8 +3298,13 @@ async def cache_ui() -> HTMLResponse:
     }
 
     function jsonBlock(value) {
-      const rendered = JSON.stringify(value, null, 2);
-      return rendered === undefined ? String(value) : rendered;
+      try {
+        if (value === undefined) return "null";
+        const rendered = JSON.stringify(value, null, 2);
+        return rendered === undefined ? "null" : rendered;
+      } catch (error) {
+        return JSON.stringify({ error: "unserializable", detail: String(error) }, null, 2);
+      }
     }
 
     function text(value) {
@@ -3302,6 +3314,29 @@ async def cache_ui() -> HTMLResponse:
     function compact(value, fallback = "none") {
       const raw = text(value).trim();
       return raw || fallback;
+    }
+
+    function safeObject(value) {
+      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    }
+
+    function safeArray(value) {
+      return Array.isArray(value) ? value : [];
+    }
+
+    function getInputValue(id) {
+      const element = document.getElementById(id);
+      if (!element || typeof element.value !== "string") return "";
+      return element.value.trim();
+    }
+
+    function setEmptyState(target, message, isError = false) {
+      if (!target) return;
+      target.innerHTML = `<div class="empty${isError ? " error" : ""}">${escapeHtml(message)}</div>`;
+    }
+
+    function safeJsonResponse(response, fallback = {}) {
+      return response.json().catch(() => fallback);
     }
 
     function formatBytes(value) {
@@ -3360,119 +3395,142 @@ async def cache_ui() -> HTMLResponse:
     }
 
     async function loadStats() {
-      const [cacheResponse, historyResponse] = await Promise.all([
-        fetch("/__proxy/cache/stats"),
-        fetch("/__proxy/history/stats")
-      ]);
-      const stats = await cacheResponse.json();
-      const history = await historyResponse.json();
-      statsEl.innerHTML = `
-        <div class="metric"><div class="metric-label">History</div><div class="metric-value">${escapeHtml(text(history.entries))}</div></div>
-        <div class="metric"><div class="metric-label">Cache Entries</div><div class="metric-value">${escapeHtml(text(stats.entries))}</div></div>
-        <div class="metric"><div class="metric-label">Hits</div><div class="metric-value">${escapeHtml(text(stats.hits))}</div></div>
-        <div class="metric"><div class="metric-label">History DB</div><div class="metric-value" title="${escapeHtml(history.history_db)}">${escapeHtml(history.history_db)}</div></div>
-      `;
+      try {
+        const [cacheResponse, historyResponse] = await Promise.all([
+          fetch("/__proxy/cache/stats"),
+          fetch("/__proxy/history/stats")
+        ]);
+        const stats = cacheResponse.ok ? await safeJsonResponse(cacheResponse, {}) : {};
+        const history = historyResponse.ok ? await safeJsonResponse(historyResponse, {}) : {};
+        const historyDb = text(history.history_db);
+        statsEl.innerHTML = `
+          <div class="metric"><div class="metric-label">History</div><div class="metric-value">${escapeHtml(text(history.entries ?? 0))}</div></div>
+          <div class="metric"><div class="metric-label">Cache Entries</div><div class="metric-value">${escapeHtml(text(stats.entries ?? 0))}</div></div>
+          <div class="metric"><div class="metric-label">Hits</div><div class="metric-value">${escapeHtml(text(stats.hits ?? 0))}</div></div>
+          <div class="metric"><div class="metric-label">History DB</div><div class="metric-value" title="${escapeHtml(historyDb)}">${escapeHtml(historyDb || "-")}</div></div>
+        `;
+      } catch (error) {
+        statsEl.innerHTML = `<div class="empty error">Failed to load stats: ${escapeHtml(String(error))}</div>`;
+      }
     }
 
     async function loadRuntimeStatus() {
-      const response = await fetch("/__proxy/health");
-      const health = await response.json();
-      const activeCount = Number(health.active_proxy_call_count || 0);
-      const activeCalls = Array.isArray(health.active_proxy_calls)
-        ? health.active_proxy_calls
-        : [];
-      const firstCall = activeCalls[0];
+      try {
+        const response = await fetch("/__proxy/health");
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const health = await safeJsonResponse(response, {});
+        const activeCount = Number(health.active_proxy_call_count || 0);
+        const activeCalls = safeArray(health.active_proxy_calls);
+        const firstCall = activeCalls[0] || null;
 
-      footerBrandEl.textContent = compact(health.brand_name, "Ollama Proxy");
-      footerVersionEl.textContent = `v${compact(health.version, "unknown")}`;
-      footerGithubEl.href = compact(health.github_url, "#");
-      footerGithubEl.textContent = health.github_url ? "GitHub" : "GitHub link pending";
-      activeDotEl.classList.toggle("busy", activeCount > 0);
+        footerBrandEl.textContent = compact(health.brand_name, "Ollama Proxy");
+        footerVersionEl.textContent = `v${compact(health.version, "unknown")}`;
+        footerGithubEl.href = compact(health.github_url, "#");
+        footerGithubEl.textContent = health.github_url ? "GitHub" : "GitHub link pending";
+        activeDotEl.classList.toggle("busy", activeCount > 0);
 
-      if (firstCall) {
-        activeCallsEl.textContent = `Active calls: ${activeCount} - ${firstCall.method} ${firstCall.path} (${firstCall.elapsed_ms} ms)`;
-      } else {
-        activeCallsEl.textContent = "Active calls: 0";
+        if (firstCall) {
+          activeCallsEl.textContent = `Active calls: ${activeCount} - ${compact(firstCall.method, "unknown")} ${compact(firstCall.path, "unknown")} (${text(firstCall.elapsed_ms)} ms)`;
+        } else {
+          activeCallsEl.textContent = "Active calls: 0";
+        }
+      } catch (error) {
+        activeCallsEl.textContent = `Active calls unavailable: ${error}`;
       }
     }
 
     async function loadEntries() {
-      const params = new URLSearchParams();
-      params.set("limit", activeView === "recent" ? "10" : "200");
-      if (activeView === "browse") {
-        for (const id of ["q", "path", "status", "cache_status", "project", "profile", "workflow", "trace_id"]) {
-          const value = document.getElementById(id).value.trim();
-          if (value) params.set(id, value);
+      try {
+        const params = new URLSearchParams();
+        params.set("limit", activeView === "recent" ? "10" : "200");
+        if (activeView === "browse") {
+          for (const id of ["q", "path", "status", "cache_status", "project", "profile", "workflow", "trace_id"]) {
+            const value = getInputValue(id);
+            if (value) params.set(id, value);
+          }
         }
-      }
+        setEmptyState(entriesEl, `Loading ${activeView === "recent" ? "recent entries" : "cache entries"}...`);
+        resultSummaryEl.textContent = activeView === "recent" ? "Loading recent activity..." : "Loading...";
 
-      entriesEl.innerHTML = `<div class="empty">Loading ${activeView === "recent" ? "recent entries" : "cache entries"}...</div>`;
-      resultSummaryEl.textContent = activeView === "recent" ? "Loading recent activity..." : "Loading...";
-      const response = await fetch(`/__proxy/history/entries?${params.toString()}`);
-      const data = await response.json();
-      entriesEl.innerHTML = "";
-      resultSummaryEl.textContent = activeView === "recent"
-        ? `${data.entries.length} most recent entries`
-        : `${data.entries.length} entries shown`;
+        const response = await fetch(`/__proxy/history/entries?${params.toString()}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await safeJsonResponse(response, { entries: [] });
+        const entries = safeArray(data.entries);
+        entriesEl.innerHTML = "";
+        resultSummaryEl.textContent = activeView === "recent"
+          ? `${entries.length} most recent entries`
+          : `${entries.length} entries shown`;
 
-      if (!data.entries.length) {
-        entriesEl.innerHTML = activeView === "recent"
-          ? '<div class="empty">No recent cache entries are available yet.</div>'
-          : '<div class="empty">No cache entries match the current filters.</div>';
-        return;
-      }
+        if (!entries.length) {
+          setEmptyState(
+            entriesEl,
+            activeView === "recent"
+              ? "No recent cache entries are available yet."
+              : "No cache entries match the current filters."
+          );
+          return;
+        }
 
-      for (const entry of data.entries) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = `entry ${entryCacheClass(entry.cache_status)}${entry.request_id === selectedKey ? " active" : ""}`;
-        const workflow = entry.workflow || {};
-        const routing = entry.routing || {};
-        button.innerHTML = `
-          <div>
-            <div class="entry-title">${escapeHtml(entryLabel(entry))}</div>
-            <div class="entry-path">${escapeHtml(entry.method)} ${escapeHtml(entry.path)}</div>
-          </div>
-          <div class="pill ${statusClass(entry.status_code)}">${escapeHtml(text(entry.status_code))}</div>
-          <div class="entry-meta">
-            <span class="pill ${cacheStatusClass(entry.cache_status)}">${escapeHtml(cacheStatusLabel(entry.cache_status))}</span>
-            <span class="pill dim mono">${escapeHtml(entry.request_id_short)}</span>
-            <span class="pill dim mono">${escapeHtml(compact(entry.cache_key_short, "no-cache-key"))}</span>
-            <span class="pill">${escapeHtml(compact(workflow.project, "no project"))}</span>
-            <span class="pill">${escapeHtml(compact(workflow.workflow, "no workflow"))}</span>
-            <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
-            <span class="pill dim">${escapeHtml(formatBytes(entry.response_bytes))}</span>
-            <span class="pill dim">${escapeHtml(text(entry.elapsed_ms))} ms</span>
-            <span class="pill dim">${escapeHtml(entry.timestamp)}</span>
-          </div>
-        `;
-        button.addEventListener("click", () => loadDetail(entry.request_id));
-        entriesEl.appendChild(button);
+        for (const rawEntry of entries) {
+          const entry = safeObject(rawEntry);
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = `entry ${entryCacheClass(entry.cache_status)}${entry.request_id === selectedKey ? " active" : ""}`;
+          const workflow = safeObject(entry.workflow);
+          const routing = safeObject(entry.routing);
+          button.innerHTML = `
+            <div>
+              <div class="entry-title">${escapeHtml(entryLabel(entry))}</div>
+              <div class="entry-path">${escapeHtml(compact(entry.method, "unknown"))} ${escapeHtml(compact(entry.path, "unknown"))}</div>
+            </div>
+            <div class="pill ${statusClass(entry.status_code)}">${escapeHtml(text(entry.status_code))}</div>
+            <div class="entry-meta">
+              <span class="pill ${cacheStatusClass(entry.cache_status)}">${escapeHtml(cacheStatusLabel(entry.cache_status))}</span>
+              <span class="pill dim mono">${escapeHtml(compact(entry.request_id_short, "n/a"))}</span>
+              <span class="pill dim mono">${escapeHtml(compact(entry.cache_key_short, "no-cache-key"))}</span>
+              <span class="pill">${escapeHtml(compact(workflow.project, "no project"))}</span>
+              <span class="pill">${escapeHtml(compact(workflow.workflow, "no workflow"))}</span>
+              <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
+              <span class="pill dim">${escapeHtml(formatBytes(entry.response_bytes))}</span>
+              <span class="pill dim">${escapeHtml(text(entry.elapsed_ms))} ms</span>
+              <span class="pill dim">${escapeHtml(compact(entry.timestamp, "unknown"))}</span>
+            </div>
+          `;
+          button.addEventListener("click", () => loadDetail(entry.request_id));
+          entriesEl.appendChild(button);
+        }
+      } catch (error) {
+        setEmptyState(entriesEl, `Failed to load entries: ${error}`, true);
+        resultSummaryEl.textContent = "Unable to load entries";
       }
     }
 
     async function loadDetail(requestId) {
-      selectedKey = requestId;
-      activeTab = "request_body";
-      detailEl.innerHTML = '<div class="empty">Loading detail...</div>';
-      document.querySelectorAll(".entry").forEach(el => el.classList.remove("active"));
+      try {
+        selectedKey = requestId;
+        activeTab = "request_body";
+        setEmptyState(detailEl, "Loading detail...");
+        document.querySelectorAll(".entry").forEach(el => el.classList.remove("active"));
 
-      const response = await fetch(`/__proxy/history/entry/${encodeURIComponent(requestId)}`);
-      if (!response.ok) {
-        detailEl.innerHTML = '<div class="empty error">Unable to load cache entry.</div>';
-        return;
+        const response = await fetch(`/__proxy/history/entry/${encodeURIComponent(requestId)}`);
+        if (!response.ok) {
+          setEmptyState(detailEl, "Unable to load cache entry.", true);
+          return;
+        }
+
+        selectedDetail = safeObject(await safeJsonResponse(response, {}));
+        renderDetail();
+        loadEntries();
+      } catch (error) {
+        setEmptyState(detailEl, `Unable to load cache entry: ${error}`, true);
       }
-
-      selectedDetail = await response.json();
-      renderDetail();
-      loadEntries();
     }
 
     function renderDetail() {
-      const item = selectedDetail;
-      const metadata = item.metadata || {};
-      const workflow = metadata.workflow || {};
-      const routing = metadata.routing || {};
+      const item = safeObject(selectedDetail);
+      const metadata = safeObject(item.metadata);
+      const workflow = safeObject(metadata.workflow);
+      const routing = safeObject(metadata.routing);
       const tabs = [
         ["request_body", "Request"],
         ["response_body", "Response"],
@@ -3488,8 +3546,8 @@ async def cache_ui() -> HTMLResponse:
         <div class="detail-head">
           <div class="detail-title-row">
             <div>
-              <h2>${escapeHtml(item.method)} ${escapeHtml(item.path)}</h2>
-              <div class="detail-sub">${escapeHtml(compact(item.request_id))}</div>
+              <h2>${escapeHtml(compact(item.method, "unknown"))} ${escapeHtml(compact(item.path, "unknown"))}</h2>
+              <div class="detail-sub">${escapeHtml(compact(item.request_id, "unknown"))}</div>
             </div>
             <div class="pill ${statusClass(item.status_code)}">${escapeHtml(text(item.status_code))}</div>
           </div>
@@ -3501,14 +3559,14 @@ async def cache_ui() -> HTMLResponse:
             <span class="pill route">${escapeHtml(compact(routing.rule, routing.enabled ? "default route" : "routing off"))}</span>
           </div>
           <div class="kv" style="margin-top: 12px;">
-            <div class="kv-item"><div class="kv-label">Model</div><div class="kv-value">${escapeHtml(compact(item.request_body?.model, "none"))}</div></div>
+            <div class="kv-item"><div class="kv-label">Model</div><div class="kv-value">${escapeHtml(compact(safeObject(item.request_body).model, "none"))}</div></div>
             <div class="kv-item"><div class="kv-label">Bytes</div><div class="kv-value">${escapeHtml(formatBytes(item.response_bytes))}</div></div>
             <div class="kv-item"><div class="kv-label">Cache Key</div><div class="kv-value">${escapeHtml(compact(item.cache_key, "none"))}</div></div>
             <div class="kv-item"><div class="kv-label">Latency</div><div class="kv-value">${escapeHtml(text(item.elapsed_ms))} ms</div></div>
             <div class="kv-item"><div class="kv-label">Content Type</div><div class="kv-value">${escapeHtml(compact(item.response_content_type, "none"))}</div></div>
             <div class="kv-item"><div class="kv-label">Trace</div><div class="kv-value">${escapeHtml(compact(workflow.trace_id, "none"))}</div></div>
             <div class="kv-item"><div class="kv-label">Step</div><div class="kv-value">${escapeHtml(compact(workflow.step, "none"))}</div></div>
-            <div class="kv-item"><div class="kv-label">Timestamp</div><div class="kv-value">${escapeHtml(item.timestamp)}</div></div>
+            <div class="kv-item"><div class="kv-label">Timestamp</div><div class="kv-value">${escapeHtml(compact(item.timestamp, "unknown"))}</div></div>
           </div>
         </div>
         <div class="tabs">
@@ -3529,16 +3587,17 @@ async def cache_ui() -> HTMLResponse:
           renderDetail();
         });
       });
-      document.getElementById("openJsonViewer").addEventListener("click", () => {
+      document.getElementById("openJsonViewer")?.addEventListener("click", () => {
         openJsonViewer(activeTab, content);
       });
-      document.getElementById("copyInlineJson").addEventListener("click", () => {
+      document.getElementById("copyInlineJson")?.addEventListener("click", () => {
         copyJson(content);
       });
     }
 
     function openJsonViewer(label, value) {
-      jsonModalTitleEl.textContent = `${label.replaceAll("_", " ")} - ${selectedDetail ? selectedDetail.cache_key : ""}`;
+      const safeLabel = compact(label, "json").replaceAll("_", " ");
+      jsonModalTitleEl.textContent = `${safeLabel} - ${compact(safeObject(selectedDetail).cache_key, "")}`;
       jsonModalContentEl.textContent = jsonBlock(value);
       jsonModalEl.classList.add("open");
     }
@@ -3548,7 +3607,11 @@ async def cache_ui() -> HTMLResponse:
     }
 
     async function copyJson(value) {
-      await copyText(jsonBlock(value));
+      try {
+        await copyText(jsonBlock(value));
+      } catch (error) {
+        console.error("Copy failed", error);
+      }
     }
 
     async function copyText(content) {
@@ -3631,6 +3694,30 @@ async def cache_ui() -> HTMLResponse:
         button.textContent = "Clear Cache";
       }
     });
+    document.getElementById("clearHistory").addEventListener("click", async () => {
+      const confirmed = window.confirm(
+        "Delete all stored request history entries? Cache entries will be kept."
+      );
+      if (!confirmed) return;
+
+      const button = document.getElementById("clearHistory");
+      button.disabled = true;
+      button.textContent = "Deleting...";
+      try {
+        const response = await fetch("/__proxy/history/clear", { method: "POST" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        selectedKey = null;
+        selectedDetail = null;
+        detailEl.innerHTML = '<div class="empty">History deleted. Cache entries are still available in the list.</div>';
+        await loadStats();
+        await loadEntries();
+      } catch (error) {
+        detailEl.innerHTML = `<div class="empty error">Failed to delete history: ${escapeHtml(String(error))}</div>`;
+      } finally {
+        button.disabled = false;
+        button.textContent = "Delete History";
+      }
+    });
     document.getElementById("closeJson").addEventListener("click", closeJsonViewer);
     document.getElementById("copyJson").addEventListener("click", () => {
       copyText(jsonModalContentEl.textContent || "");
@@ -3674,6 +3761,22 @@ async def cache_clear() -> JSONResponse:
         {
             "cache_mode": CACHE_MODE,
             "cache_db": str(CACHE_DB),
+            "cleared": True,
+        }
+    )
+
+
+@app.post("/__proxy/history/clear")
+async def history_clear() -> JSONResponse:
+    if HISTORY_ENABLED and HISTORY_DB.exists():
+        async with history_lock:
+            with sqlite3.connect(HISTORY_DB) as conn:
+                conn.execute("DELETE FROM ollama_request_history")
+
+    return JSONResponse(
+        {
+            "history_enabled": HISTORY_ENABLED,
+            "history_db": str(HISTORY_DB),
             "cleared": True,
         }
     )
@@ -4006,22 +4109,23 @@ async def proxy(path: str, request: Request):
                     )
 
                     await append_readable_log(readable_entry)
-                    await append_history(
-                        request_id=request_id,
-                        timestamp=timestamp,
-                        method=method,
-                        path=proxy_path,
-                        query=query_params,
-                        request_headers=request_headers,
-                        request_body=routed_request_body,
-                        status_code=cached["status_code"],
-                        response_headers=response_headers,
-                        response_content=cached["response_content"],
-                        response_content_type=response_content_type,
-                        elapsed_ms=elapsed_ms,
-                        cache_info=cache_info,
-                        metadata=request_metadata,
-                    )
+                    if should_record_history(proxy_path, method):
+                        await append_history(
+                            request_id=request_id,
+                            timestamp=timestamp,
+                            method=method,
+                            path=proxy_path,
+                            query=query_params,
+                            request_headers=request_headers,
+                            request_body=routed_request_body,
+                            status_code=cached["status_code"],
+                            response_headers=response_headers,
+                            response_content=cached["response_content"],
+                            response_content_type=response_content_type,
+                            elapsed_ms=elapsed_ms,
+                            cache_info=cache_info,
+                            metadata=request_metadata,
+                        )
 
                     return Response(
                         content=cached["response_content"],
@@ -4115,22 +4219,23 @@ async def proxy(path: str, request: Request):
         )
 
         await append_readable_log(readable_entry)
-        await append_history(
-            request_id=request_id,
-            timestamp=timestamp,
-            method=method,
-            path=proxy_path,
-            query=query_params,
-            request_headers=request_headers,
-            request_body=routed_request_body,
-            status_code=status_code,
-            response_headers=response_headers,
-            response_content=response_content,
-            response_content_type=response_content_type,
-            elapsed_ms=elapsed_ms,
-            cache_info=cache_info,
-            metadata=request_metadata,
-        )
+        if should_record_history(proxy_path, method):
+            await append_history(
+                request_id=request_id,
+                timestamp=timestamp,
+                method=method,
+                path=proxy_path,
+                query=query_params,
+                request_headers=request_headers,
+                request_body=routed_request_body,
+                status_code=status_code,
+                response_headers=response_headers,
+                response_content=response_content,
+                response_content_type=response_content_type,
+                elapsed_ms=elapsed_ms,
+                cache_info=cache_info,
+                metadata=request_metadata,
+            )
 
         return Response(
             content=response_content,
@@ -4171,23 +4276,24 @@ async def proxy(path: str, request: Request):
         )
 
         await append_readable_log(readable_entry)
-        await append_history(
-            request_id=request_id,
-            timestamp=timestamp,
-            method=method,
-            path=proxy_path,
-            query=query_params,
-            request_headers=request_headers,
-            request_body=routed_request_body,
-            status_code=502,
-            response_headers={},
-            response_content=stable_json(error_body).encode("utf-8"),
-            response_content_type="application/json",
-            elapsed_ms=elapsed_ms,
-            cache_info=cache_info,
-            metadata=request_metadata,
-            error=repr(exc),
-        )
+        if should_record_history(proxy_path, method):
+            await append_history(
+                request_id=request_id,
+                timestamp=timestamp,
+                method=method,
+                path=proxy_path,
+                query=query_params,
+                request_headers=request_headers,
+                request_body=routed_request_body,
+                status_code=502,
+                response_headers={},
+                response_content=stable_json(error_body).encode("utf-8"),
+                response_content_type="application/json",
+                elapsed_ms=elapsed_ms,
+                cache_info=cache_info,
+                metadata=request_metadata,
+                error=repr(exc),
+            )
 
         return JSONResponse(
             status_code=502,

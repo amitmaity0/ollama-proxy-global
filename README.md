@@ -70,6 +70,7 @@ curl 'http://127.0.0.1:11438/__proxy/cache/entries?limit=50'
 curl 'http://127.0.0.1:11438/__proxy/cache/entries?q=needle&path=/api/chat&status=200'
 curl http://127.0.0.1:11438/__proxy/cache/entry/<cache_key>
 curl -X POST http://127.0.0.1:11438/__proxy/cache/clear
+curl -X POST http://127.0.0.1:11438/__proxy/history/clear
 ```
 
 ## Cache Modes
@@ -317,6 +318,9 @@ Bypassed embedding calls are forwarded directly. They are not cached and are not
 written to the readable log. This keeps large embedding payloads from polluting
 the log and cache.
 
+The request history table is limited to model-related POST traffic, so browser
+noise such as refresh probes and favicon requests does not pollute history.
+
 ## Environment Variables
 
 Common settings:
@@ -382,6 +386,10 @@ PY
   not share in-flight state.
 - Model routing is process-local and loaded at startup. Restart the proxy after
   changing `routing.json`.
+- The inline cache UI is null-safe and tolerates empty or missing values in
+  stored entries and runtime API responses.
+- The history clear action deletes all stored request-history rows and leaves the
+  response cache intact.
 - The readable log can contain prompts and model outputs. Treat `logs/` as
   sensitive data.
 - The cache browser exposes stored request and response payloads. Do not expose
